@@ -12,7 +12,12 @@ const symptomWindow = 10 * time.Second
 
 type pathState struct {
 	clock    replyClock
-	symptoms [3]time.Time
+	symptoms [3]symptom
+}
+
+type symptom struct {
+	at     time.Time
+	failed bool
 }
 
 type waitingFlow struct {
@@ -24,14 +29,20 @@ type waitingFlow struct {
 
 // A detection is also a token for rejecting late results from canceled work.
 type detection struct {
-	source  string
-	cancel  context.CancelFunc
-	renewed time.Time
+	source       string
+	cancel       context.CancelFunc
+	renewed      time.Time
+	firstError   time.Time
+	pendingEnded chan struct{}
 }
 
 // Monitor observes a single balancer. The zero value ignores all events.
 type Monitor struct {
-	mu sync.Mutex
+	mu             sync.Mutex
+	policy         Policy
+	probes         probeSet
+	excludedLocked func(string) bool
+	acquireLocked  func(*detection) func()
 	// watermark is the router's FlowWatermark, read while changing generation.
 	watermark func() uint64
 	cutoff    uint64
@@ -54,6 +65,7 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 	}
 	m.pending = nil
 	m.paths = nil
+	m.policy = policy
 	m.selected = ""
 	m.cutoff = m.watermark()
 	if !ready || !policy.Enabled || policy.V != 1 {
@@ -106,7 +118,7 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 				return
 			}
 			f.counted = true
-			m.symptomLocked(f.tag, state)
+			m.symptomLocked(f.tag, state, false)
 		})
 		return
 	}
@@ -114,6 +126,14 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	if f != nil {
 		f.timer.Stop()
 		delete(m.pending, event.ID)
+		if f.counted && m.active != nil && m.active.source == f.tag {
+			// A reserve extension can outlive the new-symptom window only
+			// while at least one overdue transmission is still pending.
+			select {
+			case m.active.pendingEnded <- struct{}{}:
+			default:
+			}
+		}
 	}
 	switch event.Kind {
 	case session.FlowFirstReply:
@@ -121,21 +141,21 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 			return
 		}
 		state.clock.record(time.Now(), event.At.Sub(f.sent))
-		state.symptoms = [3]time.Time{}
+		state.symptoms = [3]symptom{}
 		if m.active != nil && m.active.source == event.Tag {
 			m.finishLocked(m.active)
 		}
 	case session.FlowFailed:
 		if f == nil || !f.counted {
-			m.symptomLocked(event.Tag, state)
+			m.symptomLocked(event.Tag, state, true)
 		}
 	}
 }
 
-func (m *Monitor) symptomLocked(tag string, state *pathState) {
+func (m *Monitor) symptomLocked(tag string, state *pathState, failed bool) {
 	now := time.Now()
 	times := &state.symptoms
-	times[0], times[1], times[2] = times[1], times[2], now
+	times[0], times[1], times[2] = times[1], times[2], symptom{now, failed}
 	if tag != m.selected {
 		return
 	}
@@ -143,11 +163,17 @@ func (m *Monitor) symptomLocked(tag string, state *pathState) {
 		m.active.renewed = now
 		return
 	}
-	if times[0].IsZero() || now.Sub(times[0]) > symptomWindow || m.startLocked == nil {
+	if times[0].at.IsZero() || now.Sub(times[0].at) > symptomWindow || m.startLocked == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.active = &detection{source: tag, cancel: cancel}
+	m.active = &detection{source: tag, cancel: cancel, pendingEnded: make(chan struct{}, 1)}
+	for _, s := range times {
+		if s.failed {
+			m.active.firstError = s.at
+			break
+		}
+	}
 	m.startLocked(ctx, tag)
 }
 

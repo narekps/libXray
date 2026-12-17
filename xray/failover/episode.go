@@ -1,0 +1,287 @@
+package failover
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+)
+
+type Decision struct{ Tag, Reason string }
+
+const (
+	fullFailure       = "full"
+	partialFailure    = "partial"
+	sourceLimit       = 5 * time.Second
+	confirmationDelay = 4 * time.Second
+)
+
+type episode struct {
+	m        *Monitor
+	d        *detection
+	probes   probeSet
+	origin   Path
+	reserves []Path
+	pair     []Target
+}
+
+// Evaluate evaluates the detection scheduled by startLocked. The caller owns
+// publication, including a final check of the token and the live outbound.
+func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
+	m.mu.Lock()
+	d, p, probes := m.active, m.policy, m.probes
+	m.mu.Unlock()
+	if ctx.Err() != nil || d == nil || d.source != source || probes.router == nil || probes.measure == nil {
+		return Decision{}
+	}
+	ranked := probes.router.RankedTags(probes.balancer)
+	m.mu.Lock()
+	if ctx.Err() != nil || d != m.active || source != m.selected {
+		m.mu.Unlock()
+		return Decision{}
+	}
+	if m.excludedLocked != nil {
+		ranked = slices.DeleteFunc(slices.Clone(ranked), m.excludedLocked)
+	}
+	m.mu.Unlock()
+	reserves, pair := Select(p.Paths, p.Targets, source, ranked)
+	if len(reserves) == 0 {
+		return Decision{}
+	}
+	e := episode{m: m, d: d, probes: probes, reserves: reserves, pair: pair}
+	for _, path := range p.Paths {
+		if path.Tag == source {
+			e.origin = path
+			break
+		}
+	}
+	src, best := e.standard(ctx)
+	if !e.continuing(ctx) {
+		return Decision{}
+	}
+	if networkFailure(src) && best.tag != "" {
+		return Decision{best.tag, fullFailure}
+	}
+	if src == nil && len(pair) == 2 && probes.verify != nil {
+		return e.partial(ctx, best)
+	}
+	return Decision{}
+}
+
+func (e *episode) continuing(ctx context.Context) bool {
+	e.m.mu.Lock()
+	defer e.m.mu.Unlock()
+	return ctx.Err() == nil && e.m.continuingLocked(e.d)
+}
+
+// A nil release from the optional instance budget denies this request.
+func (e *episode) acquire(ctx context.Context) func() {
+	e.m.mu.Lock()
+	defer e.m.mu.Unlock()
+	if ctx.Err() != nil || e.m.active != e.d {
+		return nil
+	}
+	if e.m.acquireLocked != nil {
+		return e.m.acquireLocked(e.d)
+	}
+	return func() {}
+}
+
+type measurement struct {
+	tag     string
+	elapsed time.Duration
+	err     error
+}
+
+func (e *episode) measure(ctx context.Context, tag string, limit time.Duration) measurement {
+	release := e.acquire(ctx)
+	if release == nil {
+		return measurement{tag: tag, err: context.Canceled}
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	elapsed, err := e.probes.measure(ctx, tag)
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return measurement{tag, elapsed, err}
+}
+
+func (e *episode) confirm(ctx context.Context, first time.Time) bool {
+	if !e.d.firstError.IsZero() {
+		first = e.d.firstError
+	}
+	timer := time.NewTimer(time.Until(first.Add(confirmationDelay)))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return e.continuing(ctx)
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (e *episode) sourceCheck(ctx context.Context) measurement {
+	start := time.Now()
+	r := e.measure(ctx, e.d.source, sourceLimit)
+	if !networkFailure(r.err) || time.Since(start) >= confirmationDelay {
+		return r
+	}
+	if !e.continuing(ctx) || !e.confirm(ctx, time.Now()) {
+		return measurement{tag: e.d.source, err: context.Canceled}
+	}
+	r = e.measure(ctx, e.d.source, sourceLimit)
+	// A recovered source ends this episode, including the partial branch.
+	if r.err == nil {
+		r.err = context.Canceled
+	}
+	return r
+}
+
+// standard runs one source and at most two hedged reserve GETs. Join all
+// workers before moving on so no late request overlaps the next round.
+func (e *episode) standard(ctx context.Context) (error, measurement) {
+	ctx, cancel := context.WithCancel(ctx)
+	backups, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	defer stop()
+	results := make(chan measurement, 3)
+	wg.Go(func() { results <- e.sourceCheck(ctx) })
+	launched, pending := 0, 0
+	launch := func() {
+		tag := e.reserves[launched].Tag
+		launched++
+		pending++
+		wg.Go(func() { results <- e.measure(backups, tag, 12*time.Second) })
+	}
+	launch()
+	hedge := time.NewTimer(650 * time.Millisecond)
+	defer hedge.Stop()
+	limit := time.NewTimer(sourceLimit)
+	defer limit.Stop()
+	var source, best measurement
+	var pendingEnded <-chan struct{}
+	for source.tag == "" || pending > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err(), measurement{}
+		case <-pendingEnded:
+			limit.Reset(0)
+		case <-limit.C:
+			// After the normal deadline recheck at the first instant outside
+			// the inclusive symptom window and whenever an overdue flow ends.
+			e.m.mu.Lock()
+			checked := time.Now()
+			valid := e.m.continuingLocked(e.d)
+			expires := e.d.renewed.Add(symptomWindow + time.Nanosecond)
+			e.m.mu.Unlock()
+			if !valid {
+				return context.Canceled, measurement{}
+			}
+			pendingEnded = e.d.pendingEnded
+			if expires.After(checked) {
+				limit.Reset(time.Until(expires))
+			}
+		case <-hedge.C:
+			if launched < len(e.reserves) && best.tag == "" && e.continuing(ctx) {
+				launch()
+			}
+		case r := <-results:
+			if r.tag == e.d.source {
+				source = r
+				// A live source is sufficient to start independent checks.
+				// Cancel outstanding GETs before using both slots for the pair.
+				if !networkFailure(r.err) {
+					return r.err, best
+				}
+				continue
+			}
+			pending--
+			if best.tag != "" {
+				continue
+			}
+			if r.err == nil {
+				best = r
+				stop()
+			} else if launched < len(e.reserves) && e.continuing(ctx) {
+				launch()
+			}
+		}
+	}
+	return source.err, best
+}
+
+func reserveTimeout(median, measured time.Duration) time.Duration {
+	if median <= 0 {
+		median = measured
+	}
+	if median <= 0 {
+		return sourceLimit
+	}
+	return min(7*time.Second, max(2500*time.Millisecond, 2*min(median, 7*time.Second)+time.Second))
+}
+
+func (e *episode) partial(ctx context.Context, best measurement) Decision {
+	for i, timeout := range []time.Duration{5500 * time.Millisecond, 7 * time.Second} {
+		started := time.Now()
+		if !e.continuing(ctx) || !e.round(ctx, e.d.source, timeout, false) {
+			return Decision{}
+		}
+		if i == 0 && time.Since(started) < confirmationDelay && !e.confirm(ctx, time.Now()) {
+			return Decision{}
+		}
+	}
+	// Preserve topology/ranking order. A normal GET can supply a timing
+	// sample but only the two independent targets verify a partial recovery.
+	for _, p := range e.reserves {
+		if p.Exit == e.origin.Exit || !e.continuing(ctx) {
+			continue
+		}
+		e.m.mu.Lock()
+		var median time.Duration
+		if state := e.m.paths[p.Tag]; state != nil {
+			median, _ = state.clock.median(time.Now())
+		}
+		e.m.mu.Unlock()
+		var measured time.Duration
+		if best.tag == p.Tag {
+			measured = best.elapsed
+		}
+		if e.round(ctx, p.Tag, reserveTimeout(median, measured), true) && e.continuing(ctx) {
+			return Decision{p.Tag, partialFailure}
+		}
+	}
+	return Decision{}
+}
+
+func (e *episode) round(ctx context.Context, tag string, timeout time.Duration, wantSuccess bool) bool {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	var passed [2]bool
+	for i, target := range e.pair {
+		wg.Go(func() {
+			release := e.acquire(ctx)
+			if release == nil {
+				cancel()
+				return
+			}
+			defer release()
+			probe, stop := context.WithTimeout(ctx, timeout)
+			defer stop()
+			err := e.probes.verify(probe, tag, target)
+			if err == nil && probe.Err() != nil {
+				err = probe.Err()
+			}
+			passed[i] = wantSuccess && err == nil || !wantSuccess && networkFailure(err)
+			if !passed[i] {
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	return ctx.Err() == nil && passed[0] && passed[1]
+}
