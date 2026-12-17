@@ -2,6 +2,7 @@ package failover
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,152 @@ func (f *monitorFixture) fail(tag string) {
 	f.stall(tag)
 	time.Sleep(4 * time.Second)
 	synctest.Wait()
+}
+
+func (f *monitorFixture) running() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.budget.running
+}
+
+func TestPartialOverlap(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		last error
+		want string
+	}{
+		{"four failures", io.EOF, "B"},
+		{"late source success", nil, "A"},
+		{"local error", errors.New("configuration"), "A"},
+		{"canceled probe", context.Canceled, "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.healthy["A"] = true
+				var source, reserve atomic.Int32
+				third, fourth := make(chan struct{}), make(chan struct{})
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					if tag != "A" {
+						if tag != "B" {
+							t.Errorf("unexpected fallback %s", tag)
+						}
+						reserve.Add(1)
+						return nil
+					}
+					if source.Add(1) <= 2 {
+						return io.EOF
+					}
+					wait, outcome := third, io.EOF
+					if target.Exit == "y" {
+						wait, outcome = fourth, tc.last
+					}
+					select {
+					case <-wait:
+						return outcome
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				f.fail("A")
+				require.Equal(t, int32(4), source.Load())
+				require.Equal(t, int32(2), reserve.Load(), "verify both targets while the source is pending")
+				require.Equal(t, "A", f.Pick("A"))
+				close(third)
+				synctest.Wait()
+				require.Equal(t, "A", f.Pick("A"), "three failures are insufficient")
+				close(fourth)
+				synctest.Wait()
+				require.Equal(t, tc.want, f.Pick("A"))
+				require.Zero(t, f.running())
+			})
+		})
+	}
+}
+
+func TestPartialSlowReserve(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"fallback", "budget", "source success", "progress", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.healthy["A"] = true
+				var source, first, second, canceled atomic.Int32
+				unblock := make(chan struct{})
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					switch tag {
+					case "A":
+						if source.Add(1) <= 2 {
+							return io.EOF
+						}
+						select {
+						case <-unblock:
+							if mode == "source success" {
+								return nil
+							}
+							return io.EOF
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					case "B":
+						if first.Add(1) == 1 {
+							<-ctx.Done()
+							if ctx.Err() == context.Canceled {
+								canceled.Add(1)
+							}
+							return ctx.Err()
+						}
+					case "C":
+						second.Add(1)
+					}
+					return nil
+				}
+				f.stall("A")
+				if mode == "budget" {
+					// Leave exactly three requests for the overlapping round.
+					f.mu.Lock()
+					used := len(f.budget.requests)
+					f.mu.Unlock()
+					f.fillBudget(t, 19-used)
+				}
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				require.Equal(t, int32(4), source.Load())
+				require.Equal(t, int32(1), first.Load(), "reserve occupies only the third slot")
+				require.Equal(t, 3, f.running())
+				switch mode {
+				case "progress":
+					f.traffic("A")
+				case "offline":
+					f.Update(f.policy, false, 2)
+				default:
+					close(unblock)
+				}
+				synctest.Wait()
+				require.Equal(t, "A", f.Pick("A"))
+				if mode == "fallback" {
+					require.Equal(t, int32(2), first.Load(), "use a freed source slot before the slow probe finishes")
+					require.Equal(t, 1, f.running())
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+					require.Equal(t, int32(2), second.Load())
+					require.Equal(t, "C", f.Pick("A"))
+				} else {
+					require.Equal(t, int32(1), canceled.Load())
+					require.Zero(t, second.Load())
+				}
+				require.Zero(t, f.running())
+				if mode == "budget" {
+					require.Len(t, f.budget.requests, 22)
+				} else {
+					require.LessOrEqual(t, len(f.budget.requests), 11)
+				}
+			})
+		})
+	}
 }
 
 func TestCascadeAndRecovery(t *testing.T) {
