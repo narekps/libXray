@@ -197,6 +197,7 @@ countGeoData
 pingBatch
 testXray
 runXray
+updateAutoFailover
 stopXray
 xrayVersion
 getXrayState
@@ -480,6 +481,63 @@ Geodata cron 不运行，但 assets 声明仍会检查本地文件。
 
 使用传入的 Xray JSON 文本启动由 libXray 管理的 Xray instance，并通过
 `stopXray` 停止。`runXrayFromJson` 不再作为独立 method 存在。
+
+省略 `payload.autoFailover` 时仍返回 `data: {}`，本次运行不接受热更新。
+如需热更新，在启动时将下例的 payload 对象作为与 `xrayJson` 同级的
+`autoFailover` 传入，即使初始策略关闭也要传入。不要将它写入内核配置或
+`env`。每次启动由调用方生成新的非空 `instanceId`。
+
+### updateAutoFailover
+
+通过 API v3 的 payload 发送完整的新状态。
+
+```json
+{
+  "apiVersion": 3,
+  "method": "updateAutoFailover",
+  "payload": {
+    "instanceId": "sample-run",
+    "sequence": 2,
+    "networkReady": true,
+    "networkEpoch": 1,
+    "policy": {
+      "v": 1,
+      "enabled": true,
+      "paths": [
+        {"tag": "path-a", "entry": null, "exit": "a", "group": "one"},
+        {"tag": "path-b", "entry": "relay", "exit": "b", "group": null}
+      ]
+    }
+  }
+}
+```
+
+启用扩展的启动和每次成功更新都返回包含请求值的
+`data: {"instanceId":"sample-run","sequence":2}`。每次变更都递增无符号 64 位
+`sequence`。以相同字段重试最近一次序号时，返回相同的确认且不重置定时器。
+如果策略、网络就绪状态和网络代次均未变化，较大的序号只更新确认序号，保留进行中的
+检查和定时器。序号冲突或过旧、`networkEpoch` 倒退、实例不匹配或内核已停止时，返回失败和
+`data: null`。
+
+仅在网络可用时设置 `networkReady` 为 true。切换网络时，即使网络始终可用，
+也要递增无符号 64 位 `networkEpoch`。发送 `policy: {"v":1,"enabled":false}`
+即可关闭策略。关闭策略、网络不可用或切换网络时，取消待处理的检查并清除固定路由。
+
+观察需要名为 `auto` 的 leastLoad 均衡器及 burst observatory。使用该均衡器
+选中的唯一 VLESS 标签。直连路径的 `entry` 为 null。出口和组使用一致的不透明
+标识符，未知组为 null。配置不兼容、版本未知、路径冲突或路径少于两条时，
+保留原有路由。确认仅表示已接收更新，也包括上述关闭状态。
+
+可选的 `policy.targets` 数组元素包含 `exit`、`group`、`ip`、`port`（8443）及
+`spki`（32 字节 SHA-256 SPKI 摘要的标准带填充 Base64）。可信策略源负责将公网单播 IPv4 和
+SPKI 指纹绑定到组已知且已列出的出口。直连地址为 IPv4 时，libXray 还会核对配置中的
+地址。如果使用域名或中转路径，则由可信策略源保证该绑定。校验时不解析域名，
+中转路径地址代表入口。跳过无效或重复目标。只有两个符合条件的不同组才能进行
+HTTPS `/probe/v1` 独立检查。没有可用目标对时仍可使用常规检查。已有连接保留原路径。
+
+仅以 `-tags failover_testtrace` 构建的测试版本提供无 payload 的
+`getAutoFailoverTrace`。快照包含代次、当前及固定标签、决策原因和 Unix 毫秒时间、
+切换次数、待处理流数量、正在运行及累计获准的探测数量。测试时请使用合成标签。
 
 ### metrics
 

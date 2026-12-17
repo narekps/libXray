@@ -68,6 +68,7 @@ func (m *Monitor) Update(policy Policy, ready bool, networkEpoch uint64) {
 	m.activity = time.Time{}
 	old := m.policy
 	m.resetLocked(policy, ready)
+	m.trace.decision("updated")
 	if m.paths == nil || m.epoch != networkEpoch {
 		m.clearLocked()
 	} else {
@@ -198,6 +199,7 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 	d := m.active
 	now := time.Now()
 	if now.Before(m.retryAt) || !m.budget.admit(now, m.cascade) {
+		m.trace.decision("backoff")
 		m.finishLocked(d)
 		return
 	}
@@ -217,6 +219,7 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 			m.pinLocked(source, decision)
 			return
 		}
+		m.trace.decision("unconfirmed")
 		delay := backoff(m.retries)
 		m.retries++
 		m.retryAt = time.Now().Add(delay + rand.N(delay/10))
@@ -238,6 +241,7 @@ func (m *Monitor) pinLocked(source string, decision Decision) {
 		m.quarantine = make(map[string]*recovery)
 	}
 	m.pin, m.source, m.switched = decision.Tag, source, time.Now()
+	m.trace.decision(decision.Reason)
 	m.verified, m.recovered = decision.Tag, ""
 	q := &recovery{due: m.switched.Add(30 * time.Second), partial: decision.Reason == partialFailure}
 	if q.partial {

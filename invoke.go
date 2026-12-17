@@ -53,6 +53,12 @@ func Invoke(requestJSON string) string {
 		return invokeTestXray(request.Payload)
 	case LibXrayMethodRunXray:
 		return invokeRunXray(request.Payload)
+	case LibXrayMethodUpdateAutoFailover:
+		update, err := decodePayload[UpdateAutoFailoverRequest](request.Payload)
+		if err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
+		return encodeAutoFailoverResponse(update, xray.UpdateAutoFailover(update))
 	case LibXrayMethodStopXray:
 		return encodeInvokeNoDataResponse(xray.StopXray())
 	case LibXrayMethodXrayVersion:
@@ -60,7 +66,7 @@ func Invoke(requestJSON string) string {
 	case LibXrayMethodGetXrayState:
 		return encodeInvokeResponse(&GetXrayStateResponse{Running: xray.GetXrayState()}, nil)
 	default:
-		return encodeInvokeResponse(nil, errors.New("unknown method"))
+		return invokeExtension(request)
 	}
 }
 func validateAPIVersion(version int) error {
@@ -248,6 +254,16 @@ func invokeRunXray(payload json.RawMessage) string {
 	if err != nil {
 		return encodeInvokeNoDataResponse(err)
 	}
-	err = xray.RunXray(request.XrayJson)
-	return encodeInvokeNoDataResponse(err)
+	if request.AutoFailover == nil {
+		return encodeInvokeNoDataResponse(xray.RunXray(request.XrayJson))
+	}
+	err = xray.RunXrayWithAutoFailover(request.XrayJson, request.AutoFailover)
+	return encodeAutoFailoverResponse(*request.AutoFailover, err)
+}
+
+func encodeAutoFailoverResponse(update UpdateAutoFailoverRequest, err error) string {
+	if err != nil {
+		return encodeInvokeNoDataResponse(err)
+	}
+	return encodeInvokeResponse(AutoFailoverResponse{InstanceID: update.InstanceID, Sequence: update.Sequence}, nil)
 }

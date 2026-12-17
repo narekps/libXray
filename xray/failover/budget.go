@@ -49,6 +49,7 @@ func (m *Monitor) requestLocked(d *detection) func() {
 	if !m.budget.acquire(time.Now(), d) {
 		return nil
 	}
+	m.trace.probes(1)
 	return func() {
 		m.mu.Lock()
 		m.budget.running--

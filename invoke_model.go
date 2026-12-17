@@ -3,6 +3,8 @@ package libXray
 
 import (
 	"encoding/json"
+
+	"github.com/xtls/libxray/xray"
 )
 
 type LibXrayMethod string
@@ -19,6 +21,7 @@ const (
 	LibXrayMethodPingBatch                   LibXrayMethod = "pingBatch"
 	LibXrayMethodTestXray                    LibXrayMethod = "testXray"
 	LibXrayMethodRunXray                     LibXrayMethod = "runXray"
+	LibXrayMethodUpdateAutoFailover          LibXrayMethod = "updateAutoFailover"
 	LibXrayMethodStopXray                    LibXrayMethod = "stopXray"
 	LibXrayMethodXrayVersion                 LibXrayMethod = "xrayVersion"
 	LibXrayMethodGetXrayState                LibXrayMethod = "getXrayState"
@@ -108,8 +111,16 @@ type PingBatchItemResponse struct {
 	Error   string `json:"error,omitempty"`
 }
 
+type UpdateAutoFailoverRequest = xray.UpdateAutoFailoverRequest
+
+type AutoFailoverResponse struct {
+	InstanceID string `json:"instanceId"`
+	Sequence   uint64 `json:"sequence"`
+}
+
 type RunXrayRequest struct {
-	XrayJson string `json:"xrayJson,omitempty"`
+	AutoFailover *UpdateAutoFailoverRequest `json:"autoFailover,omitempty"`
+	XrayJson     string                     `json:"xrayJson,omitempty"`
 }
 
 type TestXrayRequest struct {

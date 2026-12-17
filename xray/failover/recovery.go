@@ -81,6 +81,7 @@ func (m *Monitor) wakeLocked() {
 	for range 1 + len(pair) {
 		m.budget.acquire(now, nil)
 	}
+	m.trace.probes(1 + len(pair))
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelRecovery = cancel
 	m.launchLocked(func() {
@@ -110,6 +111,7 @@ func (m *Monitor) wakeLocked() {
 		if q.successes >= 2 {
 			delete(m.quarantine, tag)
 			if m.source == tag {
+				m.trace.decision("recovered")
 				m.recovered = tag
 				m.unpinLocked()
 				m.activity = time.Time{}

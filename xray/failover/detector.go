@@ -41,6 +41,7 @@ type detection struct {
 // Monitor observes a single balancer. The zero value ignores all events.
 type Monitor struct {
 	control
+	trace          monitorTrace
 	mu             sync.Mutex
 	policy         Policy
 	probes         probeSet
@@ -62,6 +63,7 @@ type Monitor struct {
 // resetLocked discards detector state on network, policy or pin changes.
 // Flow IDs are reserved before routing, even when a dial fails before Sent.
 func (m *Monitor) resetLocked(policy Policy, ready bool) {
+	m.trace.reset()
 	m.finishLocked(m.active)
 	for _, f := range m.pending {
 		f.timer.Stop()
@@ -85,6 +87,9 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 // independent latency and symptom histories of other paths.
 func (m *Monitor) selectLocked(tag string) {
 	if tag != m.selected {
+		if m.active != nil {
+			m.trace.decision("routeChanged")
+		}
 		m.finishLocked(m.active)
 		m.selected = tag
 	}
@@ -156,6 +161,7 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		state.clock.record(time.Now(), event.At.Sub(f.sent))
 		state.symptoms = [3]symptom{}
 		if m.active != nil && m.active.source == event.Tag {
+			m.trace.decision("progress")
 			m.finishLocked(m.active)
 		}
 	case session.FlowFailed:

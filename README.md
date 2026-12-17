@@ -267,6 +267,7 @@ countGeoData
 pingBatch
 testXray
 runXray
+updateAutoFailover
 stopXray
 xrayVersion
 getXrayState
@@ -600,6 +601,73 @@ Callers must handle actual startup failures.
 
 Starts the managed Xray instance from the supplied JSON text. Use `stopXray`
 to stop that instance. `runXrayFromJson` is no longer a separate method.
+
+Omitting `payload.autoFailover` keeps the original `data: {}` response and
+disables live updates for this run. To opt in, pass the object below alongside
+`xrayJson` at startup, even when the initial policy is disabled. Keep it out of
+the core config and `env`. Generate a new non-empty `instanceId` for every run.
+
+### updateAutoFailover
+
+Send the complete replacement as the payload of this API v3 call.
+
+```json
+{
+  "apiVersion": 3,
+  "method": "updateAutoFailover",
+  "payload": {
+    "instanceId": "sample-run",
+    "sequence": 2,
+    "networkReady": true,
+    "networkEpoch": 1,
+    "policy": {
+      "v": 1,
+      "enabled": true,
+      "paths": [
+        {"tag": "path-a", "entry": null, "exit": "a", "group": "one"},
+        {"tag": "path-b", "entry": "relay", "exit": "b", "group": null}
+      ]
+    }
+  }
+}
+```
+
+Both the extended start and each accepted update return
+`data: {"instanceId":"sample-run","sequence":2}` with the supplied values.
+Increase the unsigned 64-bit `sequence` for each change. Repeating the most
+recent sequence with identical fields returns the same acknowledgement without
+resetting timers. A higher sequence with unchanged policy, network readiness
+and epoch advances the acknowledgement while preserving active checks and
+timers. Conflicts, older sequences, decreasing `networkEpoch`, a different
+instance or a stopped core fail with `data: null`.
+
+Set `networkReady` only for a usable network. Increase the unsigned 64-bit
+`networkEpoch` on handover even when the network remains ready. To disable,
+send `policy: {"v":1,"enabled":false}`. Disabling, losing connectivity or
+changing networks cancels pending checks and clears routing overrides.
+
+Observation requires the `auto` leastLoad balancer and burst observatory.
+Use unique VLESS tags selected by this balancer. A direct path has a null
+`entry`. Use consistent opaque exit and group identifiers, with null for an
+unknown group. Unsupported profiles, unknown versions, inconsistent paths or
+fewer than two paths leave normal routing active. The acknowledgement confirms
+receipt of the update, including this disabled state.
+
+Optional `policy.targets` entries have `exit`, `group`, `ip`, `port` (8443)
+and `spki` (standard padded Base64 of the 32-byte SHA-256 SPKI digest). Use
+a trusted policy source to bind each public unicast IPv4 and SPKI pin to a
+listed exit with a known group. For a direct IPv4 literal, libXray also checks
+the address against the configured endpoint. For hostnames and relayed paths,
+only the policy source can establish this binding. Validation never resolves
+hostnames and relay endpoints identify entries.
+Invalid or duplicate targets are skipped. Independent checks use HTTPS
+`/probe/v1` only with two eligible groups. Ordinary checks remain available
+without such a pair. Existing connections stay on their original paths.
+
+Only test builds with `-tags failover_testtrace` expose `getAutoFailoverTrace`
+without a payload. The snapshot contains the generation, selected and pinned
+tags, decision reason and Unix time in milliseconds, switch count, pending
+streams, running and total admitted probes. Use synthetic tags in test runs.
 
 ### metrics
 
