@@ -2,6 +2,7 @@ package failover
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -13,6 +14,8 @@ const (
 	fullFailure       = "full"
 	partialFailure    = "partial"
 	sourceLimit       = 5 * time.Second
+	slowReserveGET    = 1800 * time.Millisecond
+	firstRoundLimit   = 5500 * time.Millisecond
 	confirmationDelay = 4 * time.Second
 )
 
@@ -60,9 +63,16 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 		return Decision{}
 	}
 	if networkFailure(src) && best.tag != "" {
+		// A slow successful GET can indicate shared congestion. Use only
+		// that GET's duration, excluding the hedge delay and source wait.
+		if errors.Is(src, context.DeadlineExceeded) && best.elapsed >= slowReserveGET {
+			if !e.sourcePairFailed(ctx) || !e.continuing(ctx) {
+				return Decision{}
+			}
+		}
 		return Decision{best.tag, fullFailure}
 	}
-	if src == nil && len(pair) == 2 && probes.verify != nil {
+	if src == nil {
 		decision := e.partial(ctx, best)
 		if decision.Tag != "" {
 			// Keep both excluded reserve exits when later checking recovery.
@@ -240,17 +250,25 @@ func reserveTimeout(median, measured time.Duration) time.Duration {
 	return min(7*time.Second, max(2500*time.Millisecond, 2*min(median, 7*time.Second)+time.Second))
 }
 
+func (e *episode) sourcePairFailed(ctx context.Context) bool {
+	if len(e.pair) != 2 || e.probes.verify == nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
+	checks.startPair(ctx, cancel, e.d.source, firstRoundLimit).Wait()
+	return ctx.Err() == nil
+}
+
 func (e *episode) partial(ctx context.Context, best measurement) Decision {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	checks := partialChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
 	started := time.Now()
-	if !e.continuing(ctx) {
+	if !e.continuing(ctx) || !e.sourcePairFailed(ctx) {
 		return Decision{}
 	}
-	first := checks.startPair(ctx, cancel, e.d.source, 5500*time.Millisecond)
-	first.Wait()
-	if ctx.Err() != nil || time.Since(started) < confirmationDelay && !e.confirm(ctx, time.Now()) {
+	if time.Since(started) < confirmationDelay && !e.confirm(ctx, time.Now()) {
 		return Decision{}
 	}
 	if !e.continuing(ctx) {
@@ -259,6 +277,7 @@ func (e *episode) partial(ctx context.Context, best measurement) Decision {
 
 	// Admit both source probes first. A source success or inconclusive
 	// result cancels all speculative work, even a queued reserve target.
+	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
 	second := checks.startPair(ctx, cancel, e.d.source, 7*time.Second)
 	winner := checks.reserve(ctx, best)
 	if winner == "" {
@@ -271,12 +290,12 @@ func (e *episode) partial(ctx context.Context, best measurement) Decision {
 	return Decision{winner, partialFailure}
 }
 
-type partialChecks struct {
+type targetChecks struct {
 	*episode
 	slots chan struct{}
 }
 
-func (e *partialChecks) reserve(ctx context.Context, best measurement) string {
+func (e *targetChecks) reserve(ctx context.Context, best measurement) string {
 	// Preserve topology/ranking order. A normal GET can supply a timing
 	// sample but only the two independent targets verify a partial recovery.
 	for _, p := range e.reserves {
@@ -307,7 +326,7 @@ func (e *partialChecks) reserve(ctx context.Context, best measurement) string {
 
 // Start probes in order, waiting for a free slot before spending budget
 // or starting the per-target deadline. A failed pair cancels its context.
-func (e *partialChecks) startPair(ctx context.Context, cancel context.CancelFunc, tag string, timeout time.Duration) *sync.WaitGroup {
+func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc, tag string, timeout time.Duration) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	for _, target := range e.pair {
 		select {

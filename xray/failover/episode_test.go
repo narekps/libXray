@@ -387,6 +387,141 @@ func TestPartialReserveEvidence(t *testing.T) {
 	}
 }
 
+func TestSlowReserveConfirmation(t *testing.T) {
+	t.Parallel()
+	full := Decision{"B", "full"}
+	for _, tc := range []struct {
+		name    string
+		elapsed time.Duration
+		reply   error
+		want    Decision
+		checks  int
+	}{
+		{"fast GET", 1800*time.Millisecond - time.Nanosecond, nil, full, 0},
+		{"at threshold", 1800 * time.Millisecond, nil, Decision{}, 2},
+		{"both unreachable", 2 * time.Second, io.ErrUnexpectedEOF, full, 2},
+		{"invalid response", 2 * time.Second, burst.ErrInvalidMeasurement, Decision{}, 2},
+		{"local failure", 2 * time.Second, errors.New("configuration"), Decision{}, 2},
+		{"canceled probe", 2 * time.Second, context.Canceled, Decision{}, 2},
+		{"no pair", 2 * time.Second, io.EOF, Decision{}, 0},
+		{"no verifier", 2 * time.Second, io.EOF, Decision{}, 0},
+		{"explicit failure", 2 * time.Second, nil, full, 0},
+		{"late body completion", 2 * time.Second, io.EOF, full, 2},
+		{"fast hedge", 1700 * time.Millisecond, nil, Decision{"C", "full"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m := new(Monitor)
+				var mu sync.Mutex
+				var checked []string
+				ctx := episodeFixture(m, func(ctx context.Context, tag string) (time.Duration, error) {
+					if tag == "A" {
+						if tc.name == "explicit failure" {
+							return 0, io.EOF
+						}
+						<-ctx.Done()
+						if tc.name == "late body completion" {
+							return 5 * time.Second, nil
+						}
+						return 0, ctx.Err()
+					}
+					if tc.name == "fast hedge" && tag == "B" {
+						<-ctx.Done()
+						return 0, ctx.Err()
+					}
+					if tag == "C" && tc.name != "fast hedge" {
+						return 0, io.EOF
+					}
+					time.Sleep(tc.elapsed)
+					return tc.elapsed, nil
+				}, func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					checked = append(checked, tag+target.Exit)
+					mu.Unlock()
+					if target.Exit == "x" {
+						return io.EOF
+					}
+					return tc.reply
+				})
+				switch tc.name {
+				case "no pair":
+					m.policy.Targets = m.policy.Targets[:1]
+				case "no verifier":
+					m.probes.verify = nil
+				}
+				emit(m, 4, "A", session.FlowFailed)
+				got := m.Evaluate(ctx, "A")
+				require.Equal(t, tc.want, got)
+				if tc.checks == 0 {
+					require.Empty(t, checked)
+				} else {
+					require.ElementsMatch(t, []string{"Ax", "Ay"}, checked)
+				}
+			})
+		})
+	}
+}
+
+func TestSlowReservePending(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"timeout", "progress", "offline", "budget"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				if mode == "budget" {
+					f.fillBudget(t, 18) // Three GETs and only one independent check left.
+				}
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					switch tag {
+					case "A":
+						<-ctx.Done()
+						return 0, ctx.Err()
+					case "B":
+						time.Sleep(2 * time.Second)
+						return 2 * time.Second, nil
+					default:
+						return 0, io.EOF
+					}
+				}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				f.stall("A")
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				require.Equal(t, "A", f.Pick("A"))
+				if mode == "budget" {
+					require.Len(t, f.budget.requests, 22)
+					require.Zero(t, f.running())
+					return
+				}
+				require.Equal(t, 2, f.running())
+				switch mode {
+				case "progress":
+					f.traffic("A")
+				case "offline":
+					f.Update(f.policy, false, 2)
+				case "timeout":
+					time.Sleep(5500*time.Millisecond - time.Nanosecond)
+					synctest.Wait()
+					require.Equal(t, "A", f.Pick("A"))
+					time.Sleep(time.Nanosecond)
+				}
+				synctest.Wait()
+				require.Zero(t, f.running())
+				if mode == "timeout" {
+					require.Equal(t, "B", f.Pick("A"))
+				} else {
+					require.Equal(t, "A", f.Pick("A"))
+				}
+			})
+		})
+	}
+}
+
 func TestReserveExtension(t *testing.T) {
 	t.Parallel()
 	for _, delay := range []time.Duration{11 * time.Second, 13 * time.Second} {
@@ -406,7 +541,7 @@ func TestReserveExtension(t *testing.T) {
 				case <-time.After(delay):
 					return delay, nil
 				}
-			}, nil)
+			}, func(context.Context, string, Target) error { return io.EOF })
 			emit(m, 4, "A", session.FlowSent)
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
