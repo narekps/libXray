@@ -81,7 +81,7 @@ func (m *Monitor) wakeLocked() {
 	for range 1 + len(pair) {
 		m.budget.acquire(now, nil)
 	}
-	m.trace.probes(1 + len(pair))
+	m.trace.probes(1+len(pair), m.budget.running)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelRecovery = cancel
 	m.launchLocked(func() {
@@ -108,6 +108,9 @@ func (m *Monitor) wakeLocked() {
 			q.successes = 0
 		}
 		now := time.Now()
+		if m.source == tag {
+			m.trace.recovery(q.successes, now)
+		}
 		if q.successes >= 2 {
 			delete(m.quarantine, tag)
 			if m.source == tag {

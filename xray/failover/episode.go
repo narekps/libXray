@@ -116,16 +116,25 @@ func (e *episode) measure(ctx context.Context, tag string, limit time.Duration) 
 }
 
 func (e *episode) confirm(ctx context.Context, first time.Time) bool {
-	if !e.d.firstError.IsZero() {
-		first = e.d.firstError
-	}
-	timer := time.NewTimer(time.Until(first.Add(confirmationDelay)))
+	timer := time.NewTimer(confirmationDelay)
 	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return e.continuing(ctx)
-	case <-ctx.Done():
-		return false
+	for {
+		e.m.mu.Lock()
+		for _, s := range e.d.trigger {
+			if !s.firstError.IsZero() && s.firstError.Before(first) {
+				first = s.firstError
+			}
+		}
+		e.m.mu.Unlock()
+		timer.Reset(time.Until(first.Add(confirmationDelay)))
+		select {
+		case <-e.d.errorUpdated:
+			continue
+		case <-timer.C:
+			return e.continuing(ctx)
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 

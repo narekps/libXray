@@ -79,6 +79,9 @@ func (m *Monitor) Update(policy Policy, ready bool, networkEpoch uint64) {
 			}
 			if q.partial && !slices.Equal(old.Targets, policy.Targets) {
 				q.successes = 0
+				if tag == m.source {
+					m.trace.recovery(0, time.Time{})
+				}
 				q.pair = m.recoveryPairLocked(tag, q.reserves)
 			}
 		}
@@ -222,7 +225,10 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 		m.trace.decision("unconfirmed")
 		delay := backoff(m.retries)
 		m.retries++
-		m.retryAt = time.Now().Add(delay + rand.N(delay/10))
+		start := time.Now()
+		delay += rand.N(delay / 10)
+		m.retryAt = start.Add(delay)
+		m.trace.backoff(start, delay)
 		m.retryTag = source
 	})
 }

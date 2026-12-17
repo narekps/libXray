@@ -667,7 +667,12 @@ without such a pair. Existing connections stay on their original paths.
 Only test builds with `-tags failover_testtrace` expose `getAutoFailoverTrace`
 without a payload. The snapshot contains the generation, selected and pinned
 tags, decision reason and Unix time in milliseconds, switch count, pending
-streams, running and total admitted probes. Use synthetic tags in test runs.
+streams, running and total admitted probes, and peak concurrency (`peakRunning`).
+`recoverySuccesses`, `recoveryFirstUnixMs` and `recoverySecondUnixMs` track
+consecutive successful rounds for the previous path. Both times
+remain visible after recovery until the next pin. `backoffStartUnixMs` and
+`backoffMs` describe the last scheduled retry delay including jitter. Absent
+measurements are zero. Use synthetic tags in test runs.
 
 ### metrics
 

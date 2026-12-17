@@ -29,6 +29,8 @@ func TestAutoFailoverTrace(t *testing.T) {
 	delete(fields, "decisionUnixMs")
 	require.Equal(t, map[string]any{
 		"generation": 1.0, "tag": "", "pin": "", "reason": "updated", "probes": 0.0,
-		"switches": 0.0, "running": 0.0, "pending": 0.0,
+		"switches": 0.0, "running": 0.0, "pending": 0.0, "peakRunning": 0.0,
+		"recoverySuccesses": 0.0, "recoveryFirstUnixMs": 0.0, "recoverySecondUnixMs": 0.0,
+		"backoffStartUnixMs": 0.0, "backoffMs": 0.0,
 	}, fields)
 }

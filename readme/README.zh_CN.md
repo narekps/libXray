@@ -537,7 +537,11 @@ HTTPS `/probe/v1` 独立检查。没有可用目标对时仍可使用常规检�
 
 仅以 `-tags failover_testtrace` 构建的测试版本提供无 payload 的
 `getAutoFailoverTrace`。快照包含代次、当前及固定标签、决策原因和 Unix 毫秒时间、
-切换次数、待处理流数量、正在运行及累计获准的探测数量。测试时请使用合成标签。
+切换次数、待处理流数量、正在运行及累计获准的探测数量，以及并发峰值 `peakRunning`。
+`recoverySuccesses`、`recoveryFirstUnixMs` 和 `recoverySecondUnixMs` 记录切换前路径
+连续恢复成功的轮数和时间。恢复后保留两个时间戳，直到下一次固定路径。
+`backoffStartUnixMs` 和 `backoffMs` 记录上次安排的重试等待起点和包含随机抖动的时长。
+尚无数据的字段为零。测试时请使用合成标签。
 
 ### metrics
 

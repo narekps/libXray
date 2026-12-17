@@ -2,6 +2,7 @@ package failover
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,19 +13,21 @@ const symptomWindow = 10 * time.Second
 
 type pathState struct {
 	clock    replyClock
-	symptoms [3]symptom
+	symptoms [3]*symptom
+	sequence uint64
 }
 
 type symptom struct {
-	at     time.Time
-	failed bool
+	sequence   uint64
+	at         time.Time
+	firstError time.Time
 }
 
 type waitingFlow struct {
 	tag     string
 	sent    time.Time
 	timer   *time.Timer
-	counted bool
+	symptom *symptom
 }
 
 // A detection is also a token for rejecting late results from canceled work.
@@ -34,7 +37,8 @@ type detection struct {
 	source       string
 	cancel       context.CancelFunc
 	renewed      time.Time
-	firstError   time.Time
+	trigger      [3]*symptom
+	errorUpdated chan struct{}
 	pendingEnded chan struct{}
 }
 
@@ -114,34 +118,38 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	if m.pin != "" && event.Tag != m.pin {
 		return
 	}
-	if event.Kind == session.FlowSent || event.Kind == session.FlowFailed || event.Kind == session.FlowFirstReply {
+	opening := event.Kind == session.FlowQueued || event.Kind == session.FlowSent
+	if opening || event.Kind == session.FlowFailed || event.Kind == session.FlowFirstReply {
 		m.activity = time.Now()
 		defer m.wakeLocked()
 	}
 	f := m.pending[event.ID]
-	if event.Kind == session.FlowSent {
-		if f != nil {
-			return
+	if opening {
+		// Either signal can arrive first. Only a flush starts a latency sample.
+		if f == nil {
+			f = &waitingFlow{tag: event.Tag}
+			m.pending[event.ID] = f
+			delay := time.Until(event.At.Add(state.clock.threshold(time.Now())))
+			f.timer = time.AfterFunc(delay, func() {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if m.pending[event.ID] != f {
+					return
+				}
+				f.symptom = &symptom{at: time.Now()}
+				m.symptomLocked(f.tag, state, f.symptom)
+			})
 		}
-		f = &waitingFlow{tag: event.Tag, sent: event.At}
-		m.pending[event.ID] = f
-		delay := time.Until(event.At.Add(state.clock.threshold(time.Now())))
-		f.timer = time.AfterFunc(delay, func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if m.pending[event.ID] != f {
-				return
-			}
-			f.counted = true
-			m.symptomLocked(f.tag, state, false)
-		})
+		if event.Kind == session.FlowSent && f.sent.IsZero() {
+			f.sent = event.At
+		}
 		return
 	}
 
 	if f != nil {
 		f.timer.Stop()
 		delete(m.pending, event.ID)
-		if f.counted && m.active != nil && m.active.source == f.tag {
+		if f.symptom != nil && m.active != nil && m.active.source == f.tag {
 			// A reserve extension can outlive the new-symptom window only
 			// while at least one overdue transmission is still pending.
 			select {
@@ -151,6 +159,19 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		}
 	}
 	switch event.Kind {
+	case session.FlowCanceled:
+		if f != nil && f.symptom != nil {
+			recent := &state.symptoms
+			if i := slices.Index(recent[:], f.symptom); i >= 0 {
+				copy(recent[1:i+1], recent[:i])
+				recent[0] = nil
+			}
+			// End abandoned work before it can schedule an uncertainty delay.
+			// A terminal failure, in contrast, may still supply dial evidence.
+			if d := m.active; d != nil && d.source == f.tag && !m.continuingLocked(d) {
+				m.finishLocked(d)
+			}
+		}
 	case session.FlowFirstReply:
 		if f == nil {
 			return
@@ -158,40 +179,65 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		if event.Tag == m.retryTag {
 			m.resetRetryLocked()
 		}
-		state.clock.record(time.Now(), event.At.Sub(f.sent))
-		state.symptoms = [3]symptom{}
+		if !f.sent.IsZero() {
+			state.clock.record(time.Now(), event.At.Sub(f.sent))
+		}
+		state.symptoms = [3]*symptom{}
 		if m.active != nil && m.active.source == event.Tag {
 			m.trace.decision("progress")
 			m.finishLocked(m.active)
 		}
 	case session.FlowFailed:
-		if f == nil || !f.counted {
-			m.symptomLocked(event.Tag, state, true)
+		first := event.FirstDialFailure
+		if first.IsZero() || first.Before(state.clock.last) {
+			first = event.At
+		}
+		if f == nil || f.symptom == nil {
+			m.symptomLocked(event.Tag, state, &symptom{at: time.Now(), firstError: first})
+			return
+		}
+		// The timeout already counted. Annotate the same entry, even if
+		// confirmation is underway and newer flows have shifted the window.
+		f.symptom.firstError = first
+		if d := m.active; d != nil && d.source == event.Tag {
+			if f.symptom.sequence > d.trigger[2].sequence {
+				if f.symptom.at.After(d.renewed) {
+					d.renewed = f.symptom.at
+				}
+				return
+			}
+			select {
+			case d.errorUpdated <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
 
-func (m *Monitor) symptomLocked(tag string, state *pathState, failed bool) {
-	now := time.Now()
+func (m *Monitor) symptomLocked(tag string, state *pathState, s *symptom) {
+	state.sequence++
+	s.sequence = state.sequence
+	now := s.at
 	times := &state.symptoms
-	times[0], times[1], times[2] = times[1], times[2], symptom{now, failed}
+	times[0], times[1], times[2] = times[1], times[2], s
 	if tag != m.selected {
 		return
 	}
 	if m.active != nil {
-		m.active.renewed = now
+		// A live timeout already counts via pending. Only a terminal failure
+		// can extend the evidence window beyond the lifetime of its flow.
+		if !s.firstError.IsZero() {
+			m.active.renewed = now
+		}
 		return
 	}
-	if times[0].at.IsZero() || now.Sub(times[0].at) > symptomWindow || m.startLocked == nil {
+	if times[0] == nil || now.Sub(times[0].at) > symptomWindow || m.startLocked == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.active = &detection{source: tag, cancel: cancel, pendingEnded: make(chan struct{}, 1)}
-	for _, s := range times {
-		if s.failed {
-			m.active.firstError = s.at
-			break
-		}
+	m.active = &detection{
+		source: tag, cancel: cancel, trigger: *times,
+		pendingEnded: make(chan struct{}, 1), errorUpdated: make(chan struct{}, 1),
 	}
 	m.startLocked(ctx, tag)
 }
@@ -206,7 +252,7 @@ func (m *Monitor) continuingLocked(d *detection) bool {
 		return true
 	}
 	for _, f := range m.pending {
-		if f.tag == d.source && f.counted {
+		if f.tag == d.source && f.symptom != nil {
 			return true
 		}
 	}

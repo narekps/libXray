@@ -7,11 +7,17 @@ import "time"
 // All trace fields are updated under the monitor lock. No request or
 // configuration objects are retained by the diagnostic build.
 type monitorTrace struct {
-	Generation     uint64 `json:"generation"`
-	Reason         string `json:"reason"`
-	DecisionUnixMs int64  `json:"decisionUnixMs"`
-	Probes         uint64 `json:"probes"`
-	Switches       uint64 `json:"switches"`
+	Generation           uint64 `json:"generation"`
+	Reason               string `json:"reason"`
+	DecisionUnixMs       int64  `json:"decisionUnixMs"`
+	Probes               uint64 `json:"probes"`
+	Switches             uint64 `json:"switches"`
+	RecoverySuccesses    int    `json:"recoverySuccesses"`
+	RecoveryFirstUnixMs  int64  `json:"recoveryFirstUnixMs"`
+	RecoverySecondUnixMs int64  `json:"recoverySecondUnixMs"`
+	BackoffStartUnixMs   int64  `json:"backoffStartUnixMs"`
+	BackoffMs            int64  `json:"backoffMs"`
+	PeakRunning          int    `json:"peakRunning"`
 }
 
 func (t *monitorTrace) reset() { t.Generation++ }
@@ -20,9 +26,31 @@ func (t *monitorTrace) decision(reason string) {
 	t.DecisionUnixMs = time.Now().UnixMilli()
 	if reason == fullFailure || reason == partialFailure {
 		t.Switches++
+		t.recovery(0, time.Time{})
 	}
 }
-func (t *monitorTrace) probes(n int) { t.Probes += uint64(n) }
+
+func (t *monitorTrace) probes(n, running int) {
+	t.Probes += uint64(n)
+	t.PeakRunning = max(t.PeakRunning, running)
+}
+
+func (t *monitorTrace) backoff(start time.Time, delay time.Duration) {
+	t.BackoffStartUnixMs = start.UnixMilli()
+	t.BackoffMs = delay.Milliseconds()
+}
+
+func (t *monitorTrace) recovery(successes int, at time.Time) {
+	t.RecoverySuccesses = successes
+	switch successes {
+	case 0:
+		t.RecoveryFirstUnixMs, t.RecoverySecondUnixMs = 0, 0
+	case 1:
+		t.RecoveryFirstUnixMs = at.UnixMilli()
+	case 2:
+		t.RecoverySecondUnixMs = at.UnixMilli()
+	}
+}
 
 type Trace struct {
 	monitorTrace
