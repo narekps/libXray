@@ -1,0 +1,253 @@
+package failover
+
+import (
+	"context"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/xtls/xray-core/app/observatory/burst"
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/core"
+)
+
+type measurements interface {
+	RecordMeasurement(string, time.Duration, time.Time)
+	LastSuccess(string) time.Time
+}
+
+type control struct {
+	allowed  func(string) []string
+	observer measurements
+	budget   budget
+	epoch    uint64
+	closed   bool
+
+	workers        sync.WaitGroup
+	working        chan struct{}
+	cancelRecovery context.CancelFunc
+	wake           *time.Timer
+	activity       time.Time
+
+	pin, source         string
+	verified, recovered string
+	switched            time.Time
+	quarantine          map[string]*recovery
+	cascade             bool
+
+	retryTag string
+	retryAt  time.Time
+	retries  int
+}
+
+// NewMonitor creates a disabled monitor for one balancer. The caller installs
+// OnFlow and Pick before starting the instance and closes it before shutdown.
+func NewMonitor(instance *core.Instance, r *router.Router, balancer string, observer *burst.Observer) *Monitor {
+	return newMonitor(newProbes(instance, r, balancer, observer), r.FlowWatermark, r.AllowedTags, observer)
+}
+
+func newMonitor(probes probeSet, watermark func() uint64, allowed func(string) []string, observer measurements) *Monitor {
+	m := &Monitor{probes: probes, watermark: watermark}
+	m.allowed, m.observer = allowed, observer
+	m.startLocked = m.beginLocked
+	m.excludedLocked = func(tag string) bool { return m.quarantine[tag] != nil }
+	m.acquireLocked = m.requestLocked
+	return m
+}
+
+// Update accepts an immutable, validated policy. Change the epoch on a
+// network handover, including transitions with no intermediate offline event.
+func (m *Monitor) Update(policy Policy, ready bool, networkEpoch uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.stopRecoveryLocked()
+	m.activity = time.Time{}
+	old := m.policy
+	m.resetLocked(policy, ready)
+	if m.paths == nil || m.epoch != networkEpoch {
+		m.clearLocked()
+	} else {
+		for tag, q := range m.quarantine {
+			if m.paths[tag] == nil {
+				delete(m.quarantine, tag)
+				continue
+			}
+			if q.partial && !slices.Equal(old.Targets, policy.Targets) {
+				q.successes = 0
+				q.pair = m.recoveryPairLocked(tag, q.reserves)
+			}
+		}
+		if m.pin != "" {
+			if m.paths[m.pin] == nil || m.quarantine[m.source] == nil {
+				m.unpinLocked()
+			} else {
+				m.selectLocked(m.pin)
+			}
+		}
+	}
+	m.epoch = networkEpoch
+}
+
+func (m *Monitor) clearLocked() {
+	m.quarantine = nil
+	m.unpinLocked()
+	m.switched = time.Time{}
+	m.verified, m.recovered = "", ""
+	m.resetRetryLocked()
+}
+
+// A missing source ends the hold, but the winner and freshness boundary
+// remain valid on this network. choiceLocked checks live membership again.
+func (m *Monitor) unpinLocked() {
+	m.pin, m.source, m.cascade = "", "", false
+}
+
+// Close cancels both kinds of work and joins their network operations without
+// holding the selection lock. A closed monitor cannot be reactivated.
+func (m *Monitor) Close() {
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		m.stopRecoveryLocked()
+		if m.watermark != nil {
+			m.resetLocked(Policy{}, false)
+		}
+		m.clearLocked()
+	}
+	m.mu.Unlock()
+	m.workers.Wait()
+}
+
+// Pick receives the strategy result before fallback. A stale observation
+// cannot dislodge a verified pin or by itself lift quarantine.
+func (m *Monitor) Pick(native string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.paths == nil {
+		return native
+	}
+	if m.pin != "" {
+		live := m.allowed(m.probes.balancer)
+		if slices.Contains(live, m.pin) && slices.Contains(live, m.source) {
+			return m.pin
+		}
+		m.stopRecoveryLocked()
+		if !slices.Contains(live, m.source) {
+			delete(m.quarantine, m.source)
+		}
+		m.unpinLocked()
+		m.resetLocked(m.policy, true)
+	}
+	tag := m.choiceLocked(native)
+	m.selectLocked(tag)
+	return tag
+}
+
+func (m *Monitor) choiceLocked(native string) string {
+	if m.quarantine[native] == nil && (m.switched.IsZero() || m.observer.LastSuccess(native).After(m.switched)) {
+		return native
+	}
+	live := m.allowed(m.probes.balancer)
+	usable := func(tag string) bool {
+		return tag != "" && m.paths[tag] != nil && m.quarantine[tag] == nil && slices.Contains(live, tag)
+	}
+	for _, candidate := range m.probes.router.RankedTags(m.probes.balancer) {
+		if usable(candidate) && (m.switched.IsZero() || m.observer.LastSuccess(candidate).After(m.switched)) {
+			return candidate
+		}
+	}
+	// Returning an empty tag delegates to the native result (or the core's
+	// default route). Keep an explicitly verified path until ranking catches up.
+	if usable(m.verified) {
+		return m.verified
+	}
+	if usable(m.recovered) {
+		return m.recovered
+	}
+	// No verified outbound remains in the selector. The core owns fallback.
+	return native
+}
+
+// Serialize network workers, including cancellation across generations. An
+// emergency worker can preempt recovery, but waits for its probes to drain.
+func (m *Monitor) launchLocked(run func()) {
+	previous := m.working
+	done := make(chan struct{})
+	m.working = done
+	m.workers.Go(func() {
+		if previous != nil {
+			<-previous
+		}
+		run()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		close(done)
+		if m.working == done {
+			m.working = nil
+			m.cancelRecovery = nil
+			m.wakeLocked()
+		}
+	})
+}
+
+func (m *Monitor) beginLocked(ctx context.Context, source string) {
+	d := m.active
+	now := time.Now()
+	if now.Before(m.retryAt) || !m.budget.admit(now, m.cascade) {
+		m.finishLocked(d)
+		return
+	}
+	m.cascade = false
+	m.stopRecoveryLocked()
+	m.launchLocked(func() {
+		decision := m.Evaluate(ctx, source)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if ctx.Err() != nil || m.active != d {
+			return
+		}
+		defer m.finishLocked(d)
+		live := m.allowed(m.probes.balancer)
+		if decision.Tag != "" && m.continuingLocked(d) && m.paths[decision.Tag] != nil &&
+			m.quarantine[decision.Tag] == nil && slices.Contains(live, source) && slices.Contains(live, decision.Tag) {
+			m.pinLocked(source, decision)
+			return
+		}
+		delay := backoff(m.retries)
+		m.retries++
+		m.retryAt = time.Now().Add(delay + rand.N(delay/10))
+		m.retryTag = source
+	})
+}
+
+func backoff(attempt int) time.Duration {
+	delays := [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
+	return delays[min(attempt, len(delays)-1)]
+}
+
+func (m *Monitor) resetRetryLocked() {
+	m.retryTag, m.retryAt, m.retries = "", time.Time{}, 0
+}
+
+func (m *Monitor) pinLocked(source string, decision Decision) {
+	if m.quarantine == nil {
+		m.quarantine = make(map[string]*recovery)
+	}
+	m.pin, m.source, m.switched = decision.Tag, source, time.Now()
+	m.verified, m.recovered = decision.Tag, ""
+	q := &recovery{due: m.switched.Add(30 * time.Second), partial: decision.Reason == partialFailure}
+	if q.partial {
+		q.reserves = m.active.reserves
+		q.pair = m.recoveryPairLocked(source, q.reserves)
+	}
+	m.quarantine[source] = q
+	m.cascade = true
+	m.resetRetryLocked()
+	m.activity = time.Time{}
+	m.resetLocked(m.policy, true)
+	m.selectLocked(m.pin)
+}

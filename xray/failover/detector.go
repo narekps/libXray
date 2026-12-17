@@ -29,6 +29,8 @@ type waitingFlow struct {
 
 // A detection is also a token for rejecting late results from canceled work.
 type detection struct {
+	reserves     []Path
+	requests     int
 	source       string
 	cancel       context.CancelFunc
 	renewed      time.Time
@@ -38,6 +40,7 @@ type detection struct {
 
 // Monitor observes a single balancer. The zero value ignores all events.
 type Monitor struct {
+	control
 	mu             sync.Mutex
 	policy         Policy
 	probes         probeSet
@@ -103,6 +106,13 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	if state == nil || event.ID <= m.cutoff {
 		return
 	}
+	if m.pin != "" && event.Tag != m.pin {
+		return
+	}
+	if event.Kind == session.FlowSent || event.Kind == session.FlowFailed || event.Kind == session.FlowFirstReply {
+		m.activity = time.Now()
+		defer m.wakeLocked()
+	}
 	f := m.pending[event.ID]
 	if event.Kind == session.FlowSent {
 		if f != nil {
@@ -139,6 +149,9 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	case session.FlowFirstReply:
 		if f == nil {
 			return
+		}
+		if event.Tag == m.retryTag {
+			m.resetRetryLocked()
 		}
 		state.clock.record(time.Now(), event.At.Sub(f.sent))
 		state.symptoms = [3]symptom{}

@@ -63,7 +63,14 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 		return Decision{best.tag, fullFailure}
 	}
 	if src == nil && len(pair) == 2 && probes.verify != nil {
-		return e.partial(ctx, best)
+		decision := e.partial(ctx, best)
+		if decision.Tag != "" {
+			// Keep both excluded reserve exits when later checking recovery.
+			m.mu.Lock()
+			d.reserves = reserves
+			m.mu.Unlock()
+		}
+		return decision
 	}
 	return Decision{}
 }
