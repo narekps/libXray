@@ -3,6 +3,7 @@ package failover
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -206,6 +207,180 @@ func TestConcurrentRouteReservations(t *testing.T) {
 	require.Zero(t, log.starts, "old streams must not trigger a new detection")
 	pick()("A").Finish(io.ErrUnexpectedEOF)
 	require.Equal(t, 1, log.starts, "the first stream after returning to A was lost")
+}
+
+func TestNativeChangeDuringPartialCheck(t *testing.T) {
+	t.Parallel()
+	for _, at := range []time.Duration{7700 * time.Millisecond, 11200 * time.Millisecond} {
+		t.Run(at.String(), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.probes.measure = func(context.Context, string) (time.Duration, error) {
+					time.Sleep(50 * time.Millisecond)
+					return 50 * time.Millisecond, nil
+				}
+				var mu sync.Mutex
+				checks := map[string]int{}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					checks[tag+target.Exit]++
+					mu.Unlock()
+					if tag == "B" {
+						return nil
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				stall := func(tag string) {
+					for i := range 3 {
+						if i > 0 {
+							time.Sleep(700 * time.Millisecond)
+						}
+						f.send(tag)
+					}
+					time.Sleep(1800 * time.Millisecond)
+					synctest.Wait()
+				}
+				f.Pick("A")
+				start := time.Now()
+				stall("A")
+				time.Sleep(time.Until(start.Add(at)))
+				synctest.Wait()
+				require.Equal(t, 2, f.running(), "the old source pair must still be pending")
+				require.Equal(t, "C", f.Pick("C"))
+				f.traffic("C")
+				require.Empty(t, f.pin)
+				require.Empty(t, f.quarantine)
+				require.Zero(t, f.running())
+				first := f.admitted()
+				require.Equal(t, map[time.Duration]int{7700 * time.Millisecond: 4, 11200 * time.Millisecond: 8}[at], first)
+				clear(checks)
+				second := time.Now()
+				stall("C")
+				require.Greater(t, f.admitted(), first, "a new failure after the native reply needs its own checks")
+				time.Sleep(5550 * time.Millisecond)
+				synctest.Wait()
+				require.Equal(t, 3, f.running(), "both source probes and the old path as a reserve")
+				time.Sleep(time.Until(second.Add(15750*time.Millisecond - time.Nanosecond)))
+				synctest.Wait()
+				require.Equal(t, "C", f.Pick("C"), "reserve success alone cannot end the second source round")
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				require.Equal(t, "B", f.Pick("C"))
+				require.Equal(t, map[string]int{"Cx": 2, "Cy": 2, "Ax": 1, "Bx": 1, "By": 1}, checks)
+				require.Equal(t, first+9, f.admitted())
+				require.Len(t, f.budget.episodes, 2)
+				require.Len(t, f.quarantine, 1)
+				require.True(t, f.quarantine["C"].partial)
+				before := f.admitted()
+				f.stall("B")
+				require.Equal(t, before, f.admitted(), "a third episode cannot spend the cascade slot")
+			})
+		})
+	}
+}
+
+func TestNativeChangeRequiresCurrentReply(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{
+		"no reply", "queued only", "canceled", "old reply", "different tag",
+		"returned", "new selection", "policy", "network", "old progress", "budget",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.stall("A")
+				if mode == "old progress" {
+					f.traffic("A") // The old episode ended before the native change.
+				}
+				require.Equal(t, "C", f.Pick("C"))
+				synctest.Wait()
+				next := "C"
+				switch mode {
+				case "no reply":
+					f.send("C")
+				case "queued only":
+					id := f.id.Add(1)
+					emit(f.Monitor, id, "C", session.FlowQueued)
+					emit(f.Monitor, id, "C", session.FlowFirstReply)
+				case "canceled":
+					f.send("C")
+					emit(f.Monitor, f.id.Load(), "C", session.FlowCanceled)
+					emit(f.Monitor, f.id.Load(), "C", session.FlowFirstReply)
+				case "old reply":
+					emit(f.Monitor, 1, "A", session.FlowFirstReply)
+				case "different tag":
+					next = f.Pick("B")
+					f.traffic("B")
+				case "returned":
+					f.traffic("C")
+					next = f.Pick("A")
+				case "new selection":
+					f.traffic("C")
+					f.Pick("B")
+					f.Pick("C")
+					f.traffic("C")
+				case "network":
+					f.traffic("C")
+					f.Update(f.policy, true, 2)
+				case "policy":
+					f.Update(f.policy, true, 1)
+					f.Pick("C")
+					f.traffic("C")
+				case "old progress":
+					f.traffic("C")
+				case "budget":
+					f.traffic("C")
+					f.fillBudget(t, 22-f.admitted())
+				}
+				before := f.admitted()
+				f.stall(next)
+				require.Equal(t, before, f.admitted())
+				require.Empty(t, f.pin)
+				require.Empty(t, f.quarantine)
+			})
+		})
+	}
+}
+
+func TestNativeChangeConsumesOneSlot(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"progress", "rerouted", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+				f.stall("A")
+				first := time.Now()
+				f.Pick("C")
+				f.traffic("C")
+				if mode == "expired" {
+					time.Sleep(30 * time.Second)
+				} else {
+					time.Sleep(27 * time.Second)
+				}
+				before := f.admitted()
+				f.stall("C")
+				require.Greater(t, f.admitted(), before)
+				next := "C"
+				if mode == "rerouted" {
+					next = f.Pick("B")
+				}
+				f.traffic(next)
+				time.Sleep(time.Until(first.Add(33 * time.Second)))
+				before = f.admitted()
+				f.stall(next)
+				require.Equal(t, before, f.admitted(), "the first admission expired but the second still owns the window")
+				require.Empty(t, f.pin)
+			})
+		})
+	}
 }
 
 func TestPerTagRetryAndGlobalAdmission(t *testing.T) {

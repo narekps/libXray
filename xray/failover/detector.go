@@ -11,6 +11,16 @@ import (
 
 const symptomWindow = 10 * time.Second
 
+// A native route change can earn a single cascade admission after a
+// successful payload response on the newly selected path.
+type nativeHandoff uint8
+
+const (
+	noHandoff nativeHandoff = iota
+	awaitingReply
+	confirmedHandoff
+)
+
 type pathState struct {
 	cutoff   uint64
 	clock    replyClock
@@ -60,6 +70,7 @@ type Monitor struct {
 	paths     map[string]*pathState
 	pending   map[uint64]*waitingFlow
 	selected  string
+	handoff   nativeHandoff
 	active    *detection
 
 	// startLocked must only admit and schedule work. The worker takes a
@@ -79,6 +90,7 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 	m.paths = nil
 	m.policy = policy
 	m.selected = ""
+	m.handoff = noHandoff
 	m.cutoff = m.watermark()
 	if !ready || !policy.Enabled || policy.V != 1 {
 		return
@@ -93,6 +105,7 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 // Retire the departing tag's streams while retaining its latency history.
 func (m *Monitor) selectLocked(tag string) {
 	if tag != m.selected {
+		m.handoff = noHandoff
 		if m.active != nil {
 			m.trace.decision("routeChanged")
 		}
@@ -186,6 +199,9 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		delete(m.retry, event.Tag)
 		if !f.sent.IsZero() {
 			state.clock.record(time.Now(), event.At.Sub(f.sent))
+			if m.handoff == awaitingReply {
+				m.handoff = confirmedHandoff
+			}
 		}
 		state.symptoms = [3]*symptom{}
 		if m.active != nil && m.active.source == event.Tag {

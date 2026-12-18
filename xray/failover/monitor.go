@@ -168,7 +168,14 @@ func (m *Monitor) pickLocked(native string) string {
 		m.resetLocked(m.policy, true)
 	}
 	tag := m.choiceLocked(native)
+	// Only a native choice interrupting the first admitted episode can
+	// qualify. Never carry an interrupted second slot into a later window.
+	changed := tag != m.selected && tag == native && m.active != nil && len(m.budget.episodes) == 1 &&
+		m.paths[tag] != nil && m.quarantine[tag] == nil
 	m.selectLocked(tag)
+	if changed {
+		m.handoff = awaitingReply
+	}
 	return tag
 }
 
@@ -223,12 +230,13 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 	d := m.active
 	now := time.Now()
 	retry := m.retry[source]
-	if now.Before(retry.at) || !m.budget.admit(now, m.cascade) {
+	if now.Before(retry.at) || !m.budget.admit(now, m.cascade || m.handoff == confirmedHandoff) {
 		m.trace.decision("backoff")
 		m.finishLocked(d)
 		return
 	}
 	m.cascade = false
+	m.handoff = noHandoff
 	m.stopRecoveryLocked()
 	m.launchLocked(func() {
 		decision := m.Evaluate(ctx, source)
