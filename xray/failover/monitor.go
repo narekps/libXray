@@ -9,6 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 )
 
@@ -36,13 +37,16 @@ type control struct {
 	quarantine          map[string]*recovery
 	cascade             bool
 
-	retryTag string
-	retryAt  time.Time
-	retries  int
+	retry map[string]retryState
+}
+
+type retryState struct {
+	at      time.Time
+	attempt int
 }
 
 // NewMonitor creates a disabled monitor for one balancer. The caller installs
-// OnFlow and Pick before starting the instance and closes it before shutdown.
+// OnFlow and PickFlow before starting the instance and closes it before shutdown.
 func NewMonitor(instance *core.Instance, r *router.Router, balancer string, observer *burst.Observer) *Monitor {
 	return newMonitor(newProbes(instance, r, balancer, observer), r.FlowWatermark, r.AllowedTags, observer)
 }
@@ -72,6 +76,11 @@ func (m *Monitor) Update(policy Policy, ready bool, networkEpoch uint64) {
 	if m.paths == nil || m.epoch != networkEpoch {
 		m.clearLocked()
 	} else {
+		for tag := range m.retry {
+			if m.paths[tag] == nil {
+				delete(m.retry, tag)
+			}
+		}
 		for tag, q := range m.quarantine {
 			if m.paths[tag] == nil {
 				delete(m.quarantine, tag)
@@ -101,7 +110,7 @@ func (m *Monitor) clearLocked() {
 	m.unpinLocked()
 	m.switched = time.Time{}
 	m.verified, m.recovered = "", ""
-	m.resetRetryLocked()
+	m.retry = nil
 }
 
 // A missing source ends the hold, but the winner and freshness boundary
@@ -129,8 +138,20 @@ func (m *Monitor) Close() {
 // Pick receives the strategy result before fallback. A stale observation
 // cannot dislodge a verified pin or by itself lift quarantine.
 func (m *Monitor) Pick(native string) string {
+	tag, _ := m.PickFlow(native, nil)
+	return tag
+}
+
+// PickFlow orders TCP reservations with route and generation changes. A
+// concurrent selection cannot retire an ID whose decision is still pending.
+func (m *Monitor) PickFlow(native string, flows *session.FlowObserver) (string, session.FlowReservation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	tag := m.pickLocked(native)
+	return tag, flows.Reserve()
+}
+
+func (m *Monitor) pickLocked(native string) string {
 	if m.paths == nil {
 		return native
 	}
@@ -201,7 +222,8 @@ func (m *Monitor) launchLocked(run func()) {
 func (m *Monitor) beginLocked(ctx context.Context, source string) {
 	d := m.active
 	now := time.Now()
-	if now.Before(m.retryAt) || !m.budget.admit(now, m.cascade) {
+	retry := m.retry[source]
+	if now.Before(retry.at) || !m.budget.admit(now, m.cascade) {
 		m.trace.decision("backoff")
 		m.finishLocked(d)
 		return
@@ -223,23 +245,20 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 			return
 		}
 		m.trace.decision("unconfirmed")
-		delay := backoff(m.retries)
-		m.retries++
+		delay := backoff(retry.attempt)
 		start := time.Now()
 		delay += rand.N(delay / 10)
-		m.retryAt = start.Add(delay)
+		if m.retry == nil {
+			m.retry = make(map[string]retryState)
+		}
+		m.retry[source] = retryState{at: start.Add(delay), attempt: retry.attempt + 1}
 		m.trace.backoff(start, delay)
-		m.retryTag = source
 	})
 }
 
 func backoff(attempt int) time.Duration {
 	delays := [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
 	return delays[min(attempt, len(delays)-1)]
-}
-
-func (m *Monitor) resetRetryLocked() {
-	m.retryTag, m.retryAt, m.retries = "", time.Time{}, 0
 }
 
 func (m *Monitor) pinLocked(source string, decision Decision) {
@@ -256,7 +275,7 @@ func (m *Monitor) pinLocked(source string, decision Decision) {
 	}
 	m.quarantine[source] = q
 	m.cascade = true
-	m.resetRetryLocked()
+	delete(m.retry, source)
 	m.activity = time.Time{}
 	m.resetLocked(m.policy, true)
 	m.selectLocked(m.pin)

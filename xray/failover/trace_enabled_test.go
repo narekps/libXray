@@ -82,7 +82,7 @@ func TestTraceAdmission(t *testing.T) {
 		require.Equal(t, 3, tr.PeakRunning)
 		require.Zero(t, tr.Running)
 		require.Equal(t, tr.DecisionUnixMs, tr.BackoffStartUnixMs)
-		require.Equal(t, f.retryAt.Sub(time.UnixMilli(tr.BackoffStartUnixMs)).Milliseconds(), tr.BackoffMs)
+		require.Equal(t, f.retry["A"].at.Sub(time.UnixMilli(tr.BackoffStartUnixMs)).Milliseconds(), tr.BackoffMs)
 		require.GreaterOrEqual(t, tr.BackoffMs, int64(30_000))
 		require.Less(t, tr.BackoffMs, int64(33_000))
 		f.stall("A")

@@ -58,7 +58,7 @@ func installAutoFailover(server *core.Instance, config *core.Config, initial Upd
 		if err := r.SetFlowSink(autoBalancer, a.monitor); err != nil {
 			return a, err
 		}
-		if err := r.SetSelectionPolicy(autoBalancer, a.monitor.Pick); err != nil {
+		if err := r.SetFlowSelectionPolicy(autoBalancer, a.monitor.PickFlow); err != nil {
 			return a, err
 		}
 	}

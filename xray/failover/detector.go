@@ -12,6 +12,7 @@ import (
 const symptomWindow = 10 * time.Second
 
 type pathState struct {
+	cutoff   uint64
 	clock    replyClock
 	symptoms [3]*symptom
 	sequence uint64
@@ -39,6 +40,7 @@ type detection struct {
 	renewed      time.Time
 	trigger      [3]*symptom
 	errorUpdated chan struct{}
+	symptomAdded chan struct{}
 	pendingEnded chan struct{}
 }
 
@@ -65,7 +67,7 @@ type Monitor struct {
 }
 
 // resetLocked discards detector state on network, policy or pin changes.
-// Flow IDs are reserved before routing, even when a dial fails before Sent.
+// Flow IDs are reserved at selection, even when a dial fails before Sent.
 func (m *Monitor) resetLocked(policy Policy, ready bool) {
 	m.trace.reset()
 	m.finishLocked(m.active)
@@ -87,14 +89,21 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 	}
 }
 
-// selectLocked follows the last effective choice without losing the
-// independent latency and symptom histories of other paths.
+// Retire the departing tag's streams while retaining its latency history.
 func (m *Monitor) selectLocked(tag string) {
 	if tag != m.selected {
 		if m.active != nil {
 			m.trace.decision("routeChanged")
 		}
 		m.finishLocked(m.active)
+		if old := m.paths[m.selected]; old != nil {
+			old.cutoff = m.watermark()
+			old.symptoms = [3]*symptom{}
+			for id, f := range m.pending {
+				f.timer.Stop()
+				delete(m.pending, id)
+			}
+		}
 		m.selected = tag
 	}
 }
@@ -112,10 +121,7 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.paths[event.Tag]
-	if state == nil || event.ID <= m.cutoff {
-		return
-	}
-	if m.pin != "" && event.Tag != m.pin {
+	if state == nil || event.Tag != m.selected || event.ID <= m.cutoff || event.ID <= state.cutoff {
 		return
 	}
 	opening := event.Kind == session.FlowQueued || event.Kind == session.FlowSent
@@ -176,9 +182,7 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		if f == nil {
 			return
 		}
-		if event.Tag == m.retryTag {
-			m.resetRetryLocked()
-		}
+		delete(m.retry, event.Tag)
 		if !f.sent.IsZero() {
 			state.clock.record(time.Now(), event.At.Sub(f.sent))
 		}
@@ -229,6 +233,10 @@ func (m *Monitor) symptomLocked(tag string, state *pathState, s *symptom) {
 		if !s.firstError.IsZero() {
 			m.active.renewed = now
 		}
+		select {
+		case m.active.symptomAdded <- struct{}{}:
+		default:
+		}
 		return
 	}
 	if times[0] == nil || now.Sub(times[0].at) > symptomWindow || m.startLocked == nil {
@@ -238,6 +246,7 @@ func (m *Monitor) symptomLocked(tag string, state *pathState, s *symptom) {
 	m.active = &detection{
 		source: tag, cancel: cancel, trigger: *times,
 		pendingEnded: make(chan struct{}, 1), errorUpdated: make(chan struct{}, 1),
+		symptomAdded: make(chan struct{}, 1),
 	}
 	m.startLocked(ctx, tag)
 }

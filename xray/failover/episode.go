@@ -198,7 +198,21 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 	defer limit.Stop()
 	var source, best measurement
 	var pendingEnded <-chan struct{}
-	for source.tag == "" || pending > 0 {
+	// A dial may finish between two overdue streams. Keep a due hedge
+	// armed until fresh evidence arrives or the normal deadline expires.
+	var retryHedge <-chan struct{}
+	tryHedge := func() {
+		if launched >= len(e.reserves) || best.tag != "" {
+			return
+		}
+		if !e.continuing(ctx) {
+			retryHedge = e.d.symptomAdded
+			return
+		}
+		retryHedge = nil
+		launch()
+	}
+	for source.tag == "" || pending > 0 || retryHedge != nil {
 		select {
 		case <-ctx.Done():
 			return ctx.Err(), measurement{}, sourceRound{}
@@ -220,9 +234,9 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 				limit.Reset(time.Until(expires))
 			}
 		case <-hedge.C:
-			if launched < len(e.reserves) && best.tag == "" && e.continuing(ctx) {
-				launch()
-			}
+			tryHedge()
+		case <-retryHedge:
+			tryHedge()
 		case r := <-results:
 			if r.tag == e.d.source {
 				source = r
@@ -237,9 +251,10 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 			if best.tag == "" {
 				if r.err == nil {
 					best = r
+					retryHedge = nil
 					stop()
-				} else if launched < len(e.reserves) && e.continuing(ctx) {
-					launch()
+				} else {
+					tryHedge()
 				}
 			}
 			// A canceled hedge owns its slot until its result arrives.

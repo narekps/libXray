@@ -216,9 +216,7 @@ func TestQueuedCancellationDuringConfirmation(t *testing.T) {
 				require.Len(t, f.budget.episodes, 1)
 				time.Sleep(4 * time.Second)
 				synctest.Wait()
-				require.True(t, f.retryAt.IsZero())
-				require.Zero(t, f.retries)
-				require.Empty(t, f.retryTag)
+				require.Empty(t, f.retry)
 				require.Equal(t, "A", f.Pick("A"))
 				f.probes.measure = normal
 				f.stall("A")
