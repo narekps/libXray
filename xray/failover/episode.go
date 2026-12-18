@@ -17,6 +17,9 @@ const (
 	slowReserveGET    = 1800 * time.Millisecond
 	firstRoundLimit   = 5500 * time.Millisecond
 	confirmationDelay = 4 * time.Second
+	targetLimit       = 7 * time.Second
+	// Leave three seconds of the 30-second window for the next client reply.
+	partialDecisionLimit = 27 * time.Second
 )
 
 type episode struct {
@@ -58,7 +61,8 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 			break
 		}
 	}
-	src, best, first := e.standard(ctx)
+	sourceResult, best, first := e.standard(ctx)
+	src := sourceResult.err
 	if !e.continuing(ctx) {
 		return Decision{}
 	}
@@ -85,19 +89,34 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 	}
 	if full {
 		m.mu.Lock()
-		d.slowFull = best.elapsed >= slowReserveGET
+		d.slowPin = best.elapsed >= slowReserveGET
 		m.mu.Unlock()
 		return Decision{best.tag, fullFailure}
 	}
 	if src == nil || slowTimeout {
-		decision := e.partial(ctx, best, first.started)
-		if decision.Tag != "" {
-			// Keep both excluded reserve exits when later checking recovery.
-			m.mu.Lock()
-			d.reserves = reserves
-			m.mu.Unlock()
+		var deadline time.Time
+		if best.elapsed >= slowReserveGET || src == nil && sourceResult.elapsed >= slowReserveGET {
+			// Symptoms are ordered by expiry, not by the opening of each flow.
+			earliest := d.trigger[0].started
+			for _, s := range d.trigger[1:] {
+				if s.started.Before(earliest) {
+					earliest = s.started
+				}
+			}
+			deadline = earliest.Add(partialDecisionLimit)
 		}
-		return decision
+		winner := e.partial(ctx, best, first.started, deadline)
+		if winner.tag == "" {
+			return Decision{}
+		}
+		// Only the winner's own successful target checks qualify the pin.
+		// Keep both excluded reserve exits when later checking recovery.
+		m.mu.Lock()
+		d.publishBefore = deadline
+		d.slowPin = winner.elapsed >= slowReserveGET
+		d.reserves = reserves
+		m.mu.Unlock()
+		return Decision{winner.tag, partialFailure}
 	}
 	return Decision{}
 }
@@ -187,7 +206,7 @@ func (e *episode) sourceCheck(ctx context.Context, firstDone chan<- struct{}) me
 
 // standard runs one source and at most two hedged reserve GETs. Join all
 // workers before moving on so no late request overlaps the next round.
-func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound) {
+func (e *episode) standard(ctx context.Context) (measurement, measurement, sourceRound) {
 	ctx, cancel := context.WithCancel(ctx)
 	backups, stop := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -228,7 +247,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 	for source.tag == "" || pending > 0 || retryHedge != nil {
 		select {
 		case <-ctx.Done():
-			return ctx.Err(), measurement{}, sourceRound{}
+			return measurement{err: ctx.Err()}, measurement{}, sourceRound{}
 		case <-pendingEnded:
 			limit.Reset(0)
 		case <-limit.C:
@@ -240,7 +259,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 			expires := e.d.renewed.Add(symptomWindow + time.Nanosecond)
 			e.m.mu.Unlock()
 			if !valid {
-				return context.Canceled, measurement{}, sourceRound{}
+				return measurement{err: context.Canceled}, measurement{}, sourceRound{}
 			}
 			pendingEnded = e.d.pendingEnded
 			if expires.After(checked) {
@@ -256,7 +275,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 				// A live source is sufficient to start independent checks.
 				// Cancel outstanding GETs before using both slots for the pair.
 				if !networkFailure(r.err) {
-					return r.err, best, sourceRound{}
+					return r, best, sourceRound{}
 				}
 				continue
 			}
@@ -276,18 +295,18 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 				select {
 				case <-firstDone:
 				default:
-					err, first := e.overlap(ctx, results)
-					return err, best, first
+					src, first := e.overlap(ctx, results)
+					return src, best, first
 				}
 			}
 		}
 	}
-	return source.err, best, sourceRound{}
+	return source, best, sourceRound{}
 }
 
 // Only the source GET remains in results. Join both checks even if the
 // pair finishes first, then evaluate the evidence together.
-func (e *episode) overlap(ctx context.Context, results <-chan measurement) (error, sourceRound) {
+func (e *episode) overlap(ctx context.Context, results <-chan measurement) (measurement, sourceRound) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var first sourceRound
@@ -303,7 +322,7 @@ func (e *episode) overlap(ctx context.Context, results <-chan measurement) (erro
 	if src.retried && first.failed {
 		first = sourceRound{}
 	}
-	return src.err, first
+	return src, first
 }
 
 func reserveTimeout(median, measured time.Duration) time.Duration {
@@ -313,7 +332,7 @@ func reserveTimeout(median, measured time.Duration) time.Duration {
 	if median <= 0 {
 		return sourceLimit
 	}
-	return min(7*time.Second, max(2500*time.Millisecond, 2*min(median, 7*time.Second)+time.Second))
+	return min(targetLimit, max(2500*time.Millisecond, 2*min(median, targetLimit)+time.Second))
 }
 
 type sourceRound struct {
@@ -333,29 +352,36 @@ func (e *episode) firstRound(ctx context.Context) sourceRound {
 	return sourceRound{started, ctx.Err() == nil}
 }
 
-func (e *episode) partial(ctx context.Context, best measurement, started time.Time) Decision {
+func (e *episode) partial(ctx context.Context, best measurement, started, deadline time.Time) measurement {
+	var hedgeAt time.Time
+	if !deadline.IsZero() {
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, deadline)
+		defer stop()
+		hedgeAt = deadline.Add(-targetLimit)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if time.Since(started) < confirmationDelay && !e.confirm(ctx, time.Now()) {
-		return Decision{}
+		return measurement{}
 	}
 	if !e.continuing(ctx) {
-		return Decision{}
+		return measurement{}
 	}
 
 	// Admit both source probes first. A source success or inconclusive
 	// result cancels all speculative work, even a queued reserve target.
 	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
-	second := checks.startPair(ctx, cancel, e.d.source, 7*time.Second)
-	winner := checks.reserve(ctx, best)
-	if winner == "" {
+	second := checks.startPair(ctx, cancel, e.d.source, targetLimit)
+	winner := checks.reserve(ctx, best, hedgeAt, second)
+	if winner.tag == "" {
 		cancel()
 	}
 	second.Wait()
 	if !e.continuing(ctx) {
-		return Decision{}
+		return measurement{}
 	}
-	return Decision{winner, partialFailure}
+	return winner
 }
 
 type targetChecks struct {
@@ -363,40 +389,85 @@ type targetChecks struct {
 	slots chan struct{}
 }
 
-func (e *targetChecks) reserve(ctx context.Context, best measurement) string {
-	// Preserve topology/ranking order. A normal GET can supply a timing
-	// sample but only the two independent targets verify a partial recovery.
+func (e *targetChecks) reserve(ctx context.Context, best measurement, hedgeAt time.Time, second *targetPairRun) measurement {
+	work, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	results := make(chan measurement, len(e.reserves))
+	pending := 0
 	for _, p := range e.reserves {
-		if p.Exit == e.origin.Exit || !e.continuing(ctx) {
+		if p.Exit == e.origin.Exit {
 			continue
 		}
-		e.m.mu.Lock()
-		var median time.Duration
-		if state := e.m.paths[p.Tag]; state != nil {
-			median, _ = state.clock.median(time.Now())
+		// Try the next reserve after failure. Only hedge a pending pair
+		// once both source rounds failed and the last full window begins.
+		if pending > 0 {
+			var hedge <-chan time.Time
+			if !hedgeAt.IsZero() {
+				hedge = time.After(time.Until(hedgeAt))
+			}
+			select {
+			case <-ctx.Done():
+				return measurement{}
+			case r := <-results:
+				pending--
+				if r.tag != "" {
+					return r
+				}
+			case <-hedge:
+				second.Wait()
+			}
 		}
-		e.m.mu.Unlock()
-		var measured time.Duration
-		if best.tag == p.Tag {
-			measured = best.elapsed
+		if !e.continuing(work) {
+			break
 		}
-		attempt, stop := context.WithCancel(ctx)
-		pair := e.startPair(attempt, stop, p.Tag, reserveTimeout(median, measured))
-		pair.Wait()
-		ok := attempt.Err() == nil
-		stop()
-		if ok {
-			return p.Tag
+		limit := targetLimit
+		if hedgeAt.IsZero() {
+			e.m.mu.Lock()
+			var median time.Duration
+			if state := e.m.paths[p.Tag]; state != nil {
+				median, _ = state.clock.median(time.Now())
+			}
+			e.m.mu.Unlock()
+			var measured time.Duration
+			if best.tag == p.Tag {
+				measured = best.elapsed
+			}
+			limit = reserveTimeout(median, measured)
+		}
+		attempt, stop := context.WithCancel(work)
+		pair := e.startPair(attempt, stop, p.Tag, limit)
+		pending++
+		workers.Go(func() {
+			defer stop()
+			pair.Wait()
+			if attempt.Err() != nil {
+				results <- measurement{}
+				return
+			}
+			cancel()
+			results <- measurement{tag: p.Tag, elapsed: max(pair.elapsed[0], pair.elapsed[1])}
+		})
+	}
+	for ; pending > 0; pending-- {
+		if r := <-results; r.tag != "" {
+			return r
 		}
 	}
-	return ""
+	return measurement{}
+}
+
+type targetPairRun struct {
+	sync.WaitGroup
+	elapsed [2]time.Duration
 }
 
 // Start probes in order, waiting for a free slot before spending budget
 // or starting the per-target deadline. A failed pair cancels its context.
-func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc, tag string, timeout time.Duration) *sync.WaitGroup {
-	var wg sync.WaitGroup
-	for _, target := range e.pair {
+func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc, tag string, timeout time.Duration) *targetPairRun {
+	var wg targetPairRun
+	for i, target := range e.pair {
 		select {
 		case <-ctx.Done():
 			return &wg
@@ -415,6 +486,7 @@ func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc,
 			}()
 			probe, stop := context.WithTimeout(ctx, timeout)
 			defer stop()
+			started := time.Now()
 			err := e.probes.verify(probe, tag, target)
 			if err == nil {
 				err = probe.Err()
@@ -425,6 +497,8 @@ func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc,
 				}
 			} else if err != nil {
 				cancel()
+			} else {
+				wg.elapsed[i] = time.Since(started)
 			}
 		})
 	}

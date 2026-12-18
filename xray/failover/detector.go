@@ -30,12 +30,14 @@ type pathState struct {
 
 type symptom struct {
 	sequence   uint64
+	started    time.Time
 	at         time.Time
 	firstError time.Time
 }
 
 type waitingFlow struct {
 	tag     string
+	opened  time.Time
 	sent    time.Time
 	timer   *time.Timer
 	symptom *symptom
@@ -43,17 +45,18 @@ type waitingFlow struct {
 
 // A detection is also a token for rejecting late results from canceled work.
 type detection struct {
-	slowFull     bool
-	queuedOnly   bool
-	reserves     []Path
-	requests     int
-	source       string
-	cancel       context.CancelFunc
-	renewed      time.Time
-	trigger      [3]*symptom
-	errorUpdated chan struct{}
-	symptomAdded chan struct{}
-	pendingEnded chan struct{}
+	publishBefore time.Time
+	slowPin       bool
+	queuedOnly    bool
+	reserves      []Path
+	requests      int
+	source        string
+	cancel        context.CancelFunc
+	renewed       time.Time
+	trigger       [3]*symptom
+	errorUpdated  chan struct{}
+	symptomAdded  chan struct{}
+	pendingEnded  chan struct{}
 }
 
 // Monitor observes a single balancer. The zero value ignores all events.
@@ -152,8 +155,9 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 	if opening {
 		// Either signal can arrive first. Only a flush starts a latency sample.
 		if f == nil {
-			f = &waitingFlow{tag: event.Tag}
-			m.pending[event.ID] = f
+			id := event.ID
+			f = &waitingFlow{tag: event.Tag, opened: event.At}
+			m.pending[id] = f
 			wait := state.clock.threshold(time.Now())
 			// Allow for setup on a newly pinned slow route. A subsequent
 			// flush keeps this deadline and still starts a latency sample.
@@ -164,10 +168,10 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 			f.timer = time.AfterFunc(delay, func() {
 				m.mu.Lock()
 				defer m.mu.Unlock()
-				if m.pending[event.ID] != f {
+				if m.pending[id] != f {
 					return
 				}
-				f.symptom = &symptom{at: time.Now()}
+				f.symptom = &symptom{started: f.opened, at: time.Now()}
 				m.symptomLocked(f.tag, state, f.symptom)
 			})
 		}
@@ -225,7 +229,11 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 			first = event.At
 		}
 		if f == nil || f.symptom == nil {
-			m.symptomLocked(event.Tag, state, &symptom{at: time.Now(), firstError: first})
+			started := first
+			if f != nil {
+				started = f.opened
+			}
+			m.symptomLocked(event.Tag, state, &symptom{started: started, at: time.Now(), firstError: first})
 			return
 		}
 		// The timeout already counted. Annotate the same entry, even if

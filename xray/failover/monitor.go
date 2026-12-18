@@ -249,8 +249,12 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 		live := m.allowed(m.probes.balancer)
 		if decision.Tag != "" && m.continuingLocked(d) && m.paths[decision.Tag] != nil &&
 			m.quarantine[decision.Tag] == nil && slices.Contains(live, source) && slices.Contains(live, decision.Tag) {
-			m.pinLocked(source, decision)
-			return
+			// The live selector may have blocked past the deadline.
+			now := time.Now()
+			if d.publishBefore.IsZero() || now.Before(d.publishBefore) {
+				m.pinLocked(source, decision, now)
+				return
+			}
 		}
 		m.trace.decision("unconfirmed")
 		delay := backoff(retry.attempt)
@@ -269,11 +273,11 @@ func backoff(attempt int) time.Duration {
 	return delays[min(attempt, len(delays)-1)]
 }
 
-func (m *Monitor) pinLocked(source string, decision Decision) {
+func (m *Monitor) pinLocked(source string, decision Decision, now time.Time) {
 	if m.quarantine == nil {
 		m.quarantine = make(map[string]*recovery)
 	}
-	m.pin, m.source, m.switched = decision.Tag, source, time.Now()
+	m.pin, m.source, m.switched = decision.Tag, source, now
 	m.trace.decision(decision.Reason)
 	m.verified, m.recovered = decision.Tag, ""
 	q := &recovery{due: m.switched.Add(30 * time.Second), partial: decision.Reason == partialFailure}
@@ -285,7 +289,7 @@ func (m *Monitor) pinLocked(source string, decision Decision) {
 	m.cascade = true
 	delete(m.retry, source)
 	m.activity = time.Time{}
-	slow := m.active.slowFull
+	slow := m.active.slowPin
 	m.resetLocked(m.policy, true)
 	m.selectLocked(m.pin)
 	if slow {
