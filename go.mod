@@ -67,3 +67,5 @@ require (
 	layeh.com/gopher-luar v1.0.11 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
+
+replace github.com/xtls/xray-core => github.com/narekps/Xray-core v0.0.0-20261218082436-be1b07d00761

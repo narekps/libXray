@@ -8,7 +8,7 @@ This is a wrapper around [Xray-core](https://github.com/XTLS/Xray-core) to impro
 
 1. This repository has few maintainers. If you do not report a bug or initiate a PR, your issue will be ignored.
 2. This repository does not guarantee API stability, you need to adapt it yourself.
-3. This repository is only compatible with the latest release of Xray-core.
+3. This fork requires the Xray-core revision pinned in [build](#build).
 
 # Versioning
 
@@ -40,7 +40,19 @@ Compile script. It is recommended to always use this script to compile libXray. 
 
 depends on git and go.
 
-By default, the build script does not clone [Xray-core](https://github.com/XTLS/Xray-core). It uses Go modules and pins Xray-core to release tag `v26.11.9` through its pseudo-version.
+Default builds use [Xray-core at be1b07d00761](https://github.com/narekps/Xray-core/commit/be1b07d007610b0a9e7d4b019456678b287fc514).
+The build script applies the same Go module replacement as the checked-in
+`go.mod`, including when `--no-snapshot` creates a fresh module.
+No sibling checkout or `go.work` file is required.
+
+If you import this fork into another Go module, add the replacement to the
+main module's `go.mod` as well. Go only applies replacements from the main
+module in a standalone build.
+
+```go.mod
+replace github.com/xtls/xray-core => github.com/narekps/Xray-core v0.0.0-20261218082436-be1b07d00761
+```
+
 Pass the optional `local` argument to use an existing local checkout at `../Xray-core` through a Go module `replace`.
 
 ### Usage

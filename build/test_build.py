@@ -16,6 +16,9 @@ from app.windows import WindowsBuilder
 from main import parse_build_args
 
 
+PINNED_CORE = "github.com/narekps/Xray-core@v0.0.0-20261218082436-be1b07d00761"
+
+
 class BuildTest(unittest.TestCase):
     def setUp(self):
         self.root = (
@@ -136,10 +139,11 @@ class BuildTest(unittest.TestCase):
                         "go", "mod", "edit", f"-replace={XRAY_CORE_MOD_NAME}=../Xray-core",
                     ]))
                 else:
-                    expected.extend([
-                        call(["go", "mod", "edit", f"-dropreplace={XRAY_CORE_MOD_NAME}"]),
-                        call(["go", "get", f"{XRAY_CORE_MOD_NAME}@{DEFAULT_XRAY_CORE_VERSION}"]),
-                    ])
+                    expected.append(call([
+                        "go", "mod", "edit",
+                        f"-require={XRAY_CORE_MOD_NAME}@{DEFAULT_XRAY_CORE_VERSION}",
+                        f"-replace={XRAY_CORE_MOD_NAME}={PINNED_CORE}",
+                    ]))
                 expected.append(call(["go", "mod", "tidy"]))
                 self.assertEqual(commands.call_args_list, expected)
 
@@ -152,7 +156,22 @@ class BuildTest(unittest.TestCase):
             self.builder.init_go_env()
         self.assertEqual((self.root / "go.mod").read_text(), "original module\n")
         self.assertEqual((self.root / "go.sum").read_text(), "original sums\n")
-        self.assertNotIn(call(["go", "mod", "init", LIBXRAY_MOD_NAME]), commands.call_args_list)
+        self.assertEqual(commands.call_args_list, [
+            call(["go", "mod", "edit",
+                  f"-require={XRAY_CORE_MOD_NAME}@{DEFAULT_XRAY_CORE_VERSION}",
+                  f"-replace={XRAY_CORE_MOD_NAME}={PINNED_CORE}"]),
+            call(["go", "mod", "tidy"]),
+        ])
+
+    def test_checked_in_module_matches_default_build(self):
+        root = Path(__file__).resolve().parents[1]
+        module = (root / "go.mod").read_text().splitlines()
+        fork, version = PINNED_CORE.split("@")
+        self.assertIn(f"replace {XRAY_CORE_MOD_NAME} => {fork} {version}", module)
+        self.assertIn(f"\t{XRAY_CORE_MOD_NAME} {DEFAULT_XRAY_CORE_VERSION}", module)
+        sums = (root / "go.sum").read_text().splitlines()
+        for suffix in ("", "/go.mod"):
+            self.assertTrue(any(line.startswith(f"{fork} {version}{suffix} h1:") for line in sums))
 
     def test_all_builders_accept_snapshot_option(self):
         for builder_type in (

@@ -9,7 +9,8 @@ from app.cmd import (
 
 LIBXRAY_MOD_NAME = "github.com/xtls/libxray"
 XRAY_CORE_MOD_NAME = "github.com/xtls/xray-core"
-# Go modules resolve the Xray-core v26.11.9 release tag through this version.
+# Keep the upstream requirement and the fork replacement in sync with go.mod.
+XRAY_CORE_REPLACEMENT = "github.com/narekps/Xray-core@v0.0.0-20261218082436-be1b07d00761"
 DEFAULT_XRAY_CORE_VERSION = "v1.260327.1-0.20261109052709-676eaf66f8f0"
 LOCAL_XRAY_CORE_DIR_NAME = "Xray-core"
 
@@ -96,16 +97,16 @@ class Builder(object):
                 raise Exception("go mod edit replace failed")
         else:
             ret = subprocess.run(
-                ["go", "mod", "edit", f"-dropreplace={XRAY_CORE_MOD_NAME}"]
+                [
+                    "go",
+                    "mod",
+                    "edit",
+                    f"-require={XRAY_CORE_MOD_NAME}@{DEFAULT_XRAY_CORE_VERSION}",
+                    f"-replace={XRAY_CORE_MOD_NAME}={XRAY_CORE_REPLACEMENT}",
+                ]
             )
             if ret.returncode != 0:
-                raise Exception("go mod edit dropreplace failed")
-
-            ret = subprocess.run(
-                ["go", "get", f"{XRAY_CORE_MOD_NAME}@{DEFAULT_XRAY_CORE_VERSION}"]
-            )
-            if ret.returncode != 0:
-                raise Exception("go get xray-core failed")
+                raise Exception("go mod edit pinned Xray-core failed")
 
         ret = subprocess.run(
             [

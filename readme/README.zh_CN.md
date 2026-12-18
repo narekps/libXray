@@ -6,7 +6,7 @@
 
 1. 本仓库维护人员很少。如果你不是报告 bug 或发起 PR，你的问题将被忽略。
 2. 本仓库不保证 API 稳定，你需要自行适配。
-3. 本仓库仅与 Xray-core 最新的发布版本保持兼容。
+3. This fork requires the Xray-core revision pinned in [build](#build).
 
 # 功能
 
@@ -16,7 +16,19 @@
 
 依赖 git 和 go。
 
-默认情况下，编译脚本不会 clone [Xray-core](https://github.com/XTLS/Xray-core)，而是通过 Go modules 的 pseudo-version 将 Xray-core 固定到发布版本 `v26.11.9`。
+Default builds use [Xray-core at be1b07d00761](https://github.com/narekps/Xray-core/commit/be1b07d007610b0a9e7d4b019456678b287fc514).
+The build script applies the same Go module replacement as the checked-in
+`go.mod`, including when `--no-snapshot` creates a fresh module.
+No sibling checkout or `go.work` file is required.
+
+If you import this fork into another Go module, add the replacement to the
+main module's `go.mod` as well. Go only applies replacements from the main
+module in a standalone build.
+
+```go.mod
+replace github.com/xtls/xray-core => github.com/narekps/Xray-core v0.0.0-20261218082436-be1b07d00761
+```
+
 传入可选参数 `local` 时，会通过 Go module `replace` 改用已有的本地仓库 `../Xray-core`。
 
 ### 使用方式
