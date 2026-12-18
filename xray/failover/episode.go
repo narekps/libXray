@@ -84,6 +84,9 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 		}
 	}
 	if full {
+		m.mu.Lock()
+		d.slowFull = best.elapsed >= slowReserveGET
+		m.mu.Unlock()
 		return Decision{best.tag, fullFailure}
 	}
 	if src == nil || slowTimeout {

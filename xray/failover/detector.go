@@ -43,6 +43,7 @@ type waitingFlow struct {
 
 // A detection is also a token for rejecting late results from canceled work.
 type detection struct {
+	slowFull     bool
 	queuedOnly   bool
 	reserves     []Path
 	requests     int
@@ -73,6 +74,9 @@ type Monitor struct {
 	handoff   nativeHandoff
 	active    *detection
 
+	// Only the current generation can use the slow reserve setup window.
+	queueGraceUntil time.Time
+
 	// startLocked must only admit and schedule work. The worker takes a
 	// snapshot under mu, runs checks without mu and finishes with finishLocked.
 	startLocked func(context.Context, string)
@@ -90,6 +94,7 @@ func (m *Monitor) resetLocked(policy Policy, ready bool) {
 	m.paths = nil
 	m.policy = policy
 	m.selected = ""
+	m.queueGraceUntil = time.Time{}
 	m.handoff = noHandoff
 	m.cutoff = m.watermark()
 	if !ready || !policy.Enabled || policy.V != 1 {
@@ -149,7 +154,13 @@ func (m *Monitor) OnFlow(event session.FlowEvent) {
 		if f == nil {
 			f = &waitingFlow{tag: event.Tag}
 			m.pending[event.ID] = f
-			delay := time.Until(event.At.Add(state.clock.threshold(time.Now())))
+			wait := state.clock.threshold(time.Now())
+			// Allow for setup on a newly pinned slow route. A subsequent
+			// flush keeps this deadline and still starts a latency sample.
+			if event.Kind == session.FlowQueued && state.clock.last.IsZero() && event.At.Before(m.queueGraceUntil) {
+				wait = maxWait
+			}
+			delay := time.Until(event.At.Add(wait))
 			f.timer = time.AfterFunc(delay, func() {
 				m.mu.Lock()
 				defer m.mu.Unlock()

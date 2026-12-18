@@ -285,6 +285,10 @@ func (m *Monitor) pinLocked(source string, decision Decision) {
 	m.cascade = true
 	delete(m.retry, source)
 	m.activity = time.Time{}
+	slow := m.active.slowFull
 	m.resetLocked(m.policy, true)
 	m.selectLocked(m.pin)
+	if slow {
+		m.queueGraceUntil = m.switched.Add(maxWait)
+	}
 }
