@@ -463,9 +463,15 @@ func TestSlowReserveConfirmation(t *testing.T) {
 	}
 }
 
+func (f *monitorFixture) admitted() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.budget.requests)
+}
+
 func TestSlowReservePending(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"timeout", "progress", "offline", "budget"} {
+	for _, mode := range []string{"timeout", "progress", "offline", "budget", "progress during drain"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -482,7 +488,9 @@ func TestSlowReservePending(t *testing.T) {
 						time.Sleep(2 * time.Second)
 						return 2 * time.Second, nil
 					default:
-						return 0, io.EOF
+						<-ctx.Done()
+						time.Sleep(250 * time.Millisecond) // Delayed hedge cleanup still owns a slot.
+						return 0, ctx.Err()
 					}
 				}
 				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
@@ -490,15 +498,30 @@ func TestSlowReservePending(t *testing.T) {
 					return ctx.Err()
 				}
 				f.stall("A")
-				time.Sleep(5 * time.Second)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				require.Equal(t, 2, f.running(), "wait for the canceled hedge before admitting either target")
+				if mode == "progress during drain" {
+					f.traffic("A")
+				}
+				time.Sleep(250 * time.Millisecond)
 				synctest.Wait()
 				require.Equal(t, "A", f.Pick("A"))
-				if mode == "budget" {
-					require.Len(t, f.budget.requests, 22)
+				switch mode {
+				case "progress during drain":
+					require.Equal(t, 3, f.admitted())
+					require.Zero(t, f.running())
+					return
+				case "budget":
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+					require.Equal(t, 22, f.admitted())
+					require.Equal(t, "A", f.Pick("A"))
 					require.Zero(t, f.running())
 					return
 				}
-				require.Equal(t, 2, f.running())
+				require.Equal(t, 3, f.running(), "both targets must overlap the source GET")
+				require.Equal(t, 5, f.admitted())
 				switch mode {
 				case "progress":
 					f.traffic("A")
@@ -507,15 +530,200 @@ func TestSlowReservePending(t *testing.T) {
 				case "timeout":
 					time.Sleep(5500*time.Millisecond - time.Nanosecond)
 					synctest.Wait()
+					require.Equal(t, 2, f.running())
 					require.Equal(t, "A", f.Pick("A"))
 					time.Sleep(time.Nanosecond)
 				}
 				synctest.Wait()
 				require.Zero(t, f.running())
+				require.Equal(t, 5, f.admitted())
 				if mode == "timeout" {
 					require.Equal(t, "B", f.Pick("A"))
 				} else {
 					require.Equal(t, "A", f.Pick("A"))
+				}
+			})
+		})
+	}
+}
+
+func TestSlowReserveFirstRound(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"partial", "target success", "invalid target", "full", "late reserve", "late reserve target success"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				f.fillBudget(t, 11)
+				reserveDelay := 1800 * time.Millisecond
+				if mode == "late reserve" || mode == "late reserve target success" {
+					reserveDelay = 6 * time.Second
+				}
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					switch tag {
+					case "A":
+						if mode == "full" || reserveDelay > 5*time.Second {
+							<-ctx.Done()
+							return 0, ctx.Err()
+						}
+						time.Sleep(4500 * time.Millisecond)
+						return 4500 * time.Millisecond, nil
+					case "B":
+						time.Sleep(reserveDelay)
+						return reserveDelay, nil
+					default:
+						<-ctx.Done()
+						return 0, ctx.Err()
+					}
+				}
+				var mu sync.Mutex
+				calls := map[string][]time.Duration{}
+				timeouts := func(key string) []time.Duration {
+					mu.Lock()
+					defer mu.Unlock()
+					return append([]time.Duration(nil), calls[key]...)
+				}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					deadline, _ := ctx.Deadline()
+					key := tag + target.Exit
+					mu.Lock()
+					calls[key] = append(calls[key], time.Until(deadline))
+					mu.Unlock()
+					switch key {
+					case "Ay":
+						time.Sleep(500 * time.Millisecond)
+						if mode == "target success" || mode == "late reserve target success" {
+							return nil
+						}
+						if mode == "invalid target" {
+							return burst.ErrInvalidMeasurement
+						}
+						return io.EOF
+					case "Ax", "By":
+						return io.EOF
+					default:
+						return nil
+					}
+				}
+				f.stall("A")
+				time.Sleep(reserveDelay)
+				synctest.Wait()
+				for _, key := range []string{"Ax", "Ay"} {
+					require.Equal(t, []time.Duration{5500 * time.Millisecond}, timeouts(key))
+				}
+				require.Equal(t, "A", f.Pick("A"))
+				if reserveDelay < 5*time.Second {
+					time.Sleep(2600 * time.Millisecond)
+					synctest.Wait()
+					require.Equal(t, "A", f.Pick("A"), "wait for the source GET even after two failures")
+					require.Equal(t, 16, f.admitted())
+				}
+				if mode == "partial" {
+					// A quick first round must still pass the explicit failure guard.
+					time.Sleep(4 * time.Second)
+					synctest.Wait()
+					require.Equal(t, 16, f.admitted())
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Zero(t, f.running())
+				switch mode {
+				case "partial":
+					require.Equal(t, "C", f.Pick("A"))
+					require.True(t, f.quarantine["A"].partial)
+					for _, key := range []string{"Ax", "Ay"} {
+						require.Equal(t, []time.Duration{5500 * time.Millisecond, 7 * time.Second}, timeouts(key))
+					}
+					require.Equal(t, 22, f.admitted(), "11 requests including both reserves")
+				case "full", "late reserve":
+					require.Equal(t, "B", f.Pick("A"))
+					require.False(t, f.quarantine["A"].partial)
+					require.Equal(t, 16, f.admitted())
+				default:
+					require.Equal(t, "A", f.Pick("A"))
+					require.Equal(t, 16, f.admitted(), "do not repeat a successful or inconclusive pair")
+				}
+			})
+		})
+	}
+}
+
+func TestSlowReserveConfirmationRetry(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"recovered target", "still broken", "early success", "progress during retry", "offline during fresh pair", "budget"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				if mode == "budget" {
+					f.fillBudget(t, 15) // Only one request left after the retry.
+				}
+				var attempts int
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					switch tag {
+					case "A":
+						attempts++
+						if attempts == 1 {
+							time.Sleep(2 * time.Second)
+							return 0, io.EOF
+						}
+						<-ctx.Done()
+						return 0, ctx.Err()
+					case "B":
+						time.Sleep(1800 * time.Millisecond)
+						return 1800 * time.Millisecond, nil
+					default:
+						return 0, io.EOF
+					}
+				}
+				start := time.Now().Add(1800 * time.Millisecond) // stall launches the episode.
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					switch time.Since(start) {
+					case 1800 * time.Millisecond:
+						if mode == "early success" && target.Exit == "y" {
+							return nil
+						}
+					case 11 * time.Second: // 2s failure, 4s guard, 5s retry.
+						if mode == "offline during fresh pair" {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						if mode == "recovered target" && target.Exit == "y" {
+							return nil
+						}
+					default:
+						t.Errorf("unexpected independent probe at %v", time.Since(start))
+					}
+					return io.EOF
+				}
+				f.stall("A")
+				time.Sleep(6 * time.Second)
+				synctest.Wait()
+				require.Equal(t, 1, f.running(), "only the confirmation GET is pending")
+				if mode == "progress during retry" {
+					f.traffic("A")
+				}
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				if mode == "offline during fresh pair" {
+					require.Equal(t, 2, f.running())
+					f.Update(f.policy, false, 2)
+					synctest.Wait()
+				}
+				require.Zero(t, f.running())
+				require.Equal(t, 2, attempts)
+				if mode == "still broken" {
+					require.Equal(t, "B", f.Pick("A"))
+				} else {
+					require.Equal(t, "A", f.Pick("A"))
+				}
+				switch mode {
+				case "early success", "progress during retry":
+					require.Equal(t, 6, f.admitted())
+				case "budget":
+					require.Equal(t, 22, f.admitted())
+				default:
+					require.Equal(t, 8, f.admitted(), "repeat both probes after the retry times out")
 				}
 			})
 		})

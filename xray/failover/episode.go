@@ -58,22 +58,26 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 			break
 		}
 	}
-	src, best := e.standard(ctx)
+	src, best, first := e.standard(ctx)
 	if !e.continuing(ctx) {
 		return Decision{}
 	}
-	if networkFailure(src) && best.tag != "" {
-		// A slow successful GET can indicate shared congestion. Use only
-		// that GET's duration, excluding the hedge delay and source wait.
-		if errors.Is(src, context.DeadlineExceeded) && best.elapsed >= slowReserveGET {
-			if !e.sourcePairFailed(ctx) || !e.continuing(ctx) {
-				return Decision{}
-			}
+	// A slow successful GET can indicate shared congestion. Use only
+	// that GET's duration, excluding the hedge delay and source wait.
+	full := networkFailure(src) && best.tag != ""
+	if src == nil || full && errors.Is(src, context.DeadlineExceeded) && best.elapsed >= slowReserveGET {
+		if first.started.IsZero() {
+			first = e.firstRound(ctx)
 		}
+		if !first.failed || !e.continuing(ctx) {
+			return Decision{}
+		}
+	}
+	if full {
 		return Decision{best.tag, fullFailure}
 	}
 	if src == nil {
-		decision := e.partial(ctx, best)
+		decision := e.partial(ctx, best, first.started)
 		if decision.Tag != "" {
 			// Keep both excluded reserve exits when later checking recovery.
 			m.mu.Lock()
@@ -108,6 +112,7 @@ type measurement struct {
 	tag     string
 	elapsed time.Duration
 	err     error
+	retried bool
 }
 
 func (e *episode) measure(ctx context.Context, tag string, limit time.Duration) measurement {
@@ -122,7 +127,7 @@ func (e *episode) measure(ctx context.Context, tag string, limit time.Duration) 
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return measurement{tag, elapsed, err}
+	return measurement{tag: tag, elapsed: elapsed, err: err}
 }
 
 func (e *episode) confirm(ctx context.Context, first time.Time) bool {
@@ -148,9 +153,10 @@ func (e *episode) confirm(ctx context.Context, first time.Time) bool {
 	}
 }
 
-func (e *episode) sourceCheck(ctx context.Context) measurement {
+func (e *episode) sourceCheck(ctx context.Context, firstDone chan<- struct{}) measurement {
 	start := time.Now()
 	r := e.measure(ctx, e.d.source, sourceLimit)
+	close(firstDone)
 	if !networkFailure(r.err) || time.Since(start) >= confirmationDelay {
 		return r
 	}
@@ -158,6 +164,7 @@ func (e *episode) sourceCheck(ctx context.Context) measurement {
 		return measurement{tag: e.d.source, err: context.Canceled}
 	}
 	r = e.measure(ctx, e.d.source, sourceLimit)
+	r.retried = true
 	// A recovered source ends this episode, including the partial branch.
 	if r.err == nil {
 		r.err = context.Canceled
@@ -167,7 +174,7 @@ func (e *episode) sourceCheck(ctx context.Context) measurement {
 
 // standard runs one source and at most two hedged reserve GETs. Join all
 // workers before moving on so no late request overlaps the next round.
-func (e *episode) standard(ctx context.Context) (error, measurement) {
+func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound) {
 	ctx, cancel := context.WithCancel(ctx)
 	backups, stop := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -175,7 +182,8 @@ func (e *episode) standard(ctx context.Context) (error, measurement) {
 	defer cancel()
 	defer stop()
 	results := make(chan measurement, 3)
-	wg.Go(func() { results <- e.sourceCheck(ctx) })
+	firstDone := make(chan struct{})
+	wg.Go(func() { results <- e.sourceCheck(ctx, firstDone) })
 	launched, pending := 0, 0
 	launch := func() {
 		tag := e.reserves[launched].Tag
@@ -193,7 +201,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement) {
 	for source.tag == "" || pending > 0 {
 		select {
 		case <-ctx.Done():
-			return ctx.Err(), measurement{}
+			return ctx.Err(), measurement{}, sourceRound{}
 		case <-pendingEnded:
 			limit.Reset(0)
 		case <-limit.C:
@@ -205,7 +213,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement) {
 			expires := e.d.renewed.Add(symptomWindow + time.Nanosecond)
 			e.m.mu.Unlock()
 			if !valid {
-				return context.Canceled, measurement{}
+				return context.Canceled, measurement{}, sourceRound{}
 			}
 			pendingEnded = e.d.pendingEnded
 			if expires.After(checked) {
@@ -221,23 +229,53 @@ func (e *episode) standard(ctx context.Context) (error, measurement) {
 				// A live source is sufficient to start independent checks.
 				// Cancel outstanding GETs before using both slots for the pair.
 				if !networkFailure(r.err) {
-					return r.err, best
+					return r.err, best, sourceRound{}
 				}
 				continue
 			}
 			pending--
-			if best.tag != "" {
-				continue
+			if best.tag == "" {
+				if r.err == nil {
+					best = r
+					stop()
+				} else if launched < len(e.reserves) && e.continuing(ctx) {
+					launch()
+				}
 			}
-			if r.err == nil {
-				best = r
-				stop()
-			} else if launched < len(e.reserves) && e.continuing(ctx) {
-				launch()
+			// A canceled hedge owns its slot until its result arrives.
+			// Start the pair only while the original GET is still pending.
+			if pending == 0 && best.elapsed >= slowReserveGET && e.continuing(ctx) {
+				select {
+				case <-firstDone:
+				default:
+					err, first := e.overlap(ctx, results)
+					return err, best, first
+				}
 			}
 		}
 	}
-	return source.err, best
+	return source.err, best, sourceRound{}
+}
+
+// Only the source GET remains in results. Join both checks even if the
+// pair finishes first: the GET decides whether this is full or partial.
+func (e *episode) overlap(ctx context.Context, results <-chan measurement) (error, sourceRound) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var first sourceRound
+	var wg sync.WaitGroup
+	wg.Go(func() { first = e.firstRound(ctx) })
+	src := <-results
+	if src.err != nil && !errors.Is(src.err, context.DeadlineExceeded) {
+		cancel()
+	}
+	wg.Wait()
+	// Failures observed before a confirmation retry cannot corroborate
+	// its timeout. Require a fresh pair, retaining any earlier veto.
+	if src.retried && first.failed {
+		first = sourceRound{}
+	}
+	return src.err, first
 }
 
 func reserveTimeout(median, measured time.Duration) time.Duration {
@@ -250,24 +288,26 @@ func reserveTimeout(median, measured time.Duration) time.Duration {
 	return min(7*time.Second, max(2500*time.Millisecond, 2*min(median, 7*time.Second)+time.Second))
 }
 
-func (e *episode) sourcePairFailed(ctx context.Context) bool {
-	if len(e.pair) != 2 || e.probes.verify == nil {
-		return false
+type sourceRound struct {
+	started time.Time
+	failed  bool
+}
+
+func (e *episode) firstRound(ctx context.Context) sourceRound {
+	if len(e.pair) != 2 || e.probes.verify == nil || !e.continuing(ctx) {
+		return sourceRound{}
 	}
+	started := time.Now()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
 	checks.startPair(ctx, cancel, e.d.source, firstRoundLimit).Wait()
-	return ctx.Err() == nil
+	return sourceRound{started, ctx.Err() == nil}
 }
 
-func (e *episode) partial(ctx context.Context, best measurement) Decision {
+func (e *episode) partial(ctx context.Context, best measurement, started time.Time) Decision {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	started := time.Now()
-	if !e.continuing(ctx) || !e.sourcePairFailed(ctx) {
-		return Decision{}
-	}
 	if time.Since(started) < confirmationDelay && !e.confirm(ctx, time.Now()) {
 		return Decision{}
 	}
