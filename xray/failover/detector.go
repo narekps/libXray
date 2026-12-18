@@ -33,6 +33,7 @@ type waitingFlow struct {
 
 // A detection is also a token for rejecting late results from canceled work.
 type detection struct {
+	queuedOnly   bool
 	reserves     []Path
 	requests     int
 	source       string
@@ -251,10 +252,26 @@ func (m *Monitor) symptomLocked(tag string, state *pathState, s *symptom) {
 	m.startLocked(ctx, tag)
 }
 
+// The caller checks the active detection and holds mu. Queued data can
+// time out before the transport has actually flushed any payload.
+func (m *Monitor) overdueSentLocked(source string) bool {
+	for _, f := range m.pending {
+		if f.tag == source && f.symptom != nil && !f.sent.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 // continuingLocked is required before extra rounds and publication. A new
 // symptom must follow admission, even if its timestamp equals the third one's.
 func (m *Monitor) continuingLocked(d *detection) bool {
 	if d == nil || d != m.active || d.source != m.selected {
+		return false
+	}
+	// A late flush between evaluation and publication invalidates a
+	// queued-only result. It lacks the second pair and reserve evidence.
+	if d.queuedOnly && m.overdueSentLocked(d.source) {
 		return false
 	}
 	if !d.renewed.IsZero() && time.Since(d.renewed) <= symptomWindow {

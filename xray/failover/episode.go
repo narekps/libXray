@@ -65,18 +65,28 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 	// A slow successful GET can indicate shared congestion. Use only
 	// that GET's duration, excluding the hedge delay and source wait.
 	full := networkFailure(src) && best.tag != ""
-	if src == nil || full && errors.Is(src, context.DeadlineExceeded) && best.elapsed >= slowReserveGET {
+	slowTimeout := full && errors.Is(src, context.DeadlineExceeded) && best.elapsed >= slowReserveGET
+	if src == nil || slowTimeout {
 		if first.started.IsZero() {
 			first = e.firstRound(ctx)
 		}
-		if !first.failed || !e.continuing(ctx) {
+		m.mu.Lock()
+		valid := first.failed && ctx.Err() == nil && m.continuingLocked(d)
+		if valid && slowTimeout {
+			// A flush may have arrived during the first pair. Reuse that
+			// round and require partial evidence for an overdue sent stream.
+			full = !m.overdueSentLocked(source)
+			d.queuedOnly = full
+		}
+		m.mu.Unlock()
+		if !valid {
 			return Decision{}
 		}
 	}
 	if full {
 		return Decision{best.tag, fullFailure}
 	}
-	if src == nil {
+	if src == nil || slowTimeout {
 		decision := e.partial(ctx, best, first.started)
 		if decision.Tag != "" {
 			// Keep both excluded reserve exits when later checking recovery.
@@ -273,7 +283,7 @@ func (e *episode) standard(ctx context.Context) (error, measurement, sourceRound
 }
 
 // Only the source GET remains in results. Join both checks even if the
-// pair finishes first: the GET decides whether this is full or partial.
+// pair finishes first, then evaluate the evidence together.
 func (e *episode) overlap(ctx context.Context, results <-chan measurement) (error, sourceRound) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

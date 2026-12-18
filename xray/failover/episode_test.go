@@ -469,6 +469,165 @@ func (f *monitorFixture) admitted() int {
 	return len(f.budget.requests)
 }
 
+func (f *monitorFixture) stallQueued(tag string) {
+	f.Pick(tag)
+	for range 3 {
+		emit(f.Monitor, f.id.Add(1), tag, session.FlowQueued)
+	}
+	time.Sleep(1800 * time.Millisecond)
+	synctest.Wait()
+}
+
+func TestSlowTimeoutEvidence(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{
+		"sent", "late flush", "late reserve", "second reserve", "split successes",
+		"queued", "not overdue", "other tag", "old generation", "fast reserve", "reset",
+		"progress", "canceled", "new network", "no pair", "budget", "target succeeds", "invalid target",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				if mode == "no pair" {
+					f.policy.Targets = f.policy.Targets[:1]
+					f.Update(f.policy, true, 1)
+				}
+				if mode == "old generation" {
+					f.Pick("A")
+					f.send("A")
+					f.Update(f.policy, true, 2)
+				}
+				used := 11
+				if mode == "budget" {
+					used = 14 // One slot short of a full round on the reserve.
+				}
+				f.fillBudget(t, used)
+				delay := 1800 * time.Millisecond
+				switch mode {
+				case "fast reserve":
+					delay--
+				case "late reserve":
+					delay = 6 * time.Second
+				}
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					switch tag {
+					case "A":
+						if mode == "reset" {
+							return 0, io.EOF
+						}
+						<-ctx.Done()
+						return 0, ctx.Err()
+					case "B":
+						time.Sleep(delay)
+						return delay, nil
+					default:
+						<-ctx.Done()
+						return 0, ctx.Err()
+					}
+				}
+				var mu sync.Mutex
+				calls := map[string]int{}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					key := tag + target.Exit
+					mu.Lock()
+					calls[key]++
+					n := calls[key]
+					mu.Unlock()
+					if tag == "A" {
+						if n == 2 && target.Exit == "y" {
+							switch mode {
+							case "target succeeds":
+								return nil
+							case "invalid target":
+								return burst.ErrInvalidMeasurement
+							}
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					time.Sleep(100 * time.Millisecond)
+					if key == "By" && (mode == "second reserve" || mode == "split successes") ||
+						key == "Cx" && mode == "split successes" {
+						return io.EOF
+					}
+					return nil
+				}
+				switch mode {
+				case "queued", "late flush", "not overdue", "other tag", "old generation":
+					f.stallQueued("A")
+				default:
+					f.stall("A")
+				}
+				time.Sleep(6 * time.Second) // The source GET has timed out, the first pair is still running.
+				synctest.Wait()
+				switch mode {
+				case "late flush":
+					emit(f.Monitor, 1, "A", session.FlowSent)
+				case "not overdue":
+					f.send("A")
+				case "other tag":
+					f.send("B")
+				case "old generation":
+					emit(f.Monitor, 1, "A", session.FlowSent)
+				}
+				time.Sleep(1350 * time.Millisecond)
+				synctest.Wait()
+				switch mode {
+				case "sent", "late flush", "second reserve", "split successes", "progress", "canceled", "new network", "budget":
+					require.Equal(t, 3, f.running(), "both source checks and one reserve must overlap")
+					require.Equal(t, "A", f.Pick("A"))
+				}
+				switch mode {
+				case "progress":
+					f.traffic("A")
+				case "canceled":
+					for id := uint64(1); id <= 3; id++ {
+						emit(f.Monitor, id, "A", session.FlowCanceled)
+					}
+				case "new network":
+					f.Update(f.policy, true, 2)
+				}
+				time.Sleep(12 * time.Second)
+				synctest.Wait()
+				require.Zero(t, f.running())
+				require.LessOrEqual(t, f.admitted(), min(used+11, 22))
+				switch mode {
+				case "sent", "late flush", "late reserve", "second reserve":
+					want, total := "B", 9
+					expected := map[string]int{"Ax": 2, "Ay": 2, "Bx": 1, "By": 1}
+					if mode == "second reserve" {
+						want, total = "C", 11
+						expected["Cx"], expected["Cy"] = 1, 1
+					}
+					require.Equal(t, want, f.Pick("A"))
+					require.Equal(t, expected, calls)
+					require.Equal(t, used+total, f.admitted())
+					q := f.quarantine["A"]
+					require.NotNil(t, q)
+					require.True(t, q.partial)
+					require.Equal(t, f.policy.Targets, q.pair)
+					require.Len(t, q.reserves, 2)
+				case "queued", "not overdue", "other tag", "old generation":
+					require.Equal(t, "B", f.Pick("A"))
+					require.Equal(t, map[string]int{"Ax": 1, "Ay": 1}, calls)
+					require.False(t, f.quarantine["A"].partial)
+				case "fast reserve", "reset":
+					require.Equal(t, "B", f.Pick("A"))
+					require.Empty(t, calls)
+					require.False(t, f.quarantine["A"].partial)
+				default:
+					require.Equal(t, "A", f.Pick("A"))
+					require.Empty(t, f.quarantine)
+					if mode == "budget" {
+						require.Equal(t, 22, f.admitted())
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestSlowReservePending(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"timeout", "progress", "offline", "budget", "progress during drain"} {
@@ -497,7 +656,7 @@ func TestSlowReservePending(t *testing.T) {
 					<-ctx.Done()
 					return ctx.Err()
 				}
-				f.stall("A")
+				f.stallQueued("A")
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 				require.Equal(t, 2, f.running(), "wait for the canceled hedge before admitting either target")
@@ -605,7 +764,7 @@ func TestSlowReserveFirstRound(t *testing.T) {
 						return nil
 					}
 				}
-				f.stall("A")
+				f.stallQueued("A")
 				time.Sleep(reserveDelay)
 				synctest.Wait()
 				for _, key := range []string{"Ax", "Ay"} {
@@ -650,7 +809,7 @@ func TestSlowReserveFirstRound(t *testing.T) {
 
 func TestSlowReserveConfirmationRetry(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"recovered target", "still broken", "early success", "progress during retry", "offline during fresh pair", "budget"} {
+	for _, mode := range []string{"recovered target", "still broken", "early success", "progress during retry", "offline during fresh pair", "budget", "sent after retry"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -683,6 +842,10 @@ func TestSlowReserveConfirmationRetry(t *testing.T) {
 						if mode == "early success" && target.Exit == "y" {
 							return nil
 						}
+					case 15 * time.Second:
+						if mode == "sent after retry" && tag != "A" {
+							return nil
+						}
 					case 11 * time.Second: // 2s failure, 4s guard, 5s retry.
 						if mode == "offline during fresh pair" {
 							<-ctx.Done()
@@ -696,7 +859,11 @@ func TestSlowReserveConfirmationRetry(t *testing.T) {
 					}
 					return io.EOF
 				}
-				f.stall("A")
+				if mode == "sent after retry" {
+					f.stall("A")
+				} else {
+					f.stallQueued("A")
+				}
 				time.Sleep(6 * time.Second)
 				synctest.Wait()
 				require.Equal(t, 1, f.running(), "only the confirmation GET is pending")
@@ -705,6 +872,14 @@ func TestSlowReserveConfirmationRetry(t *testing.T) {
 				}
 				time.Sleep(5 * time.Second)
 				synctest.Wait()
+				if mode == "sent after retry" {
+					time.Sleep(4 * time.Second)
+					synctest.Wait()
+					require.Equal(t, "A", f.Pick("A"), "a retry leaves no budget for both reserve targets")
+					require.Equal(t, 11, f.admitted())
+					require.Zero(t, f.running())
+					return
+				}
 				if mode == "offline during fresh pair" {
 					require.Equal(t, 2, f.running())
 					f.Update(f.policy, false, 2)
@@ -750,12 +925,15 @@ func TestReserveExtension(t *testing.T) {
 					return delay, nil
 				}
 			}, func(context.Context, string, Target) error { return io.EOF })
-			emit(m, 4, "A", session.FlowSent)
+			emit(m, 4, "A", session.FlowQueued)
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
 			got := m.Evaluate(ctx, "A")
 			if delay == 11*time.Second {
-				require.Equal(t, "B", got.Tag)
+				require.Equal(t, Decision{"B", fullFailure}, got)
+				require.True(t, m.continuingLocked(m.active))
+				emit(m, 4, "A", session.FlowSent)
+				require.False(t, m.continuingLocked(m.active), "a flush before publication invalidates a queued-only decision")
 			} else {
 				require.Empty(t, got)
 			}
