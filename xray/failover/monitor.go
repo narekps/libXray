@@ -235,6 +235,7 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 		m.finishLocked(d)
 		return
 	}
+	m.trace.admit(now)
 	m.cascade = false
 	m.handoff = noHandoff
 	m.stopRecoveryLocked()
@@ -278,7 +279,7 @@ func (m *Monitor) pinLocked(source string, decision Decision, now time.Time) {
 		m.quarantine = make(map[string]*recovery)
 	}
 	m.pin, m.source, m.switched = decision.Tag, source, now
-	m.trace.decision(decision.Reason)
+	m.trace.pin(source, decision, now)
 	m.verified, m.recovered = decision.Tag, ""
 	q := &recovery{due: m.switched.Add(30 * time.Second), partial: decision.Reason == partialFailure}
 	if q.partial {

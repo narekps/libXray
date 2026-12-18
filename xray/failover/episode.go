@@ -348,6 +348,7 @@ func (e *episode) firstRound(ctx context.Context) sourceRound {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
+	e.traceRound(1)
 	checks.startPair(ctx, cancel, e.d.source, firstRoundLimit).Wait()
 	return sourceRound{started, ctx.Err() == nil}
 }
@@ -372,6 +373,7 @@ func (e *episode) partial(ctx context.Context, best measurement, started, deadli
 	// Admit both source probes first. A source success or inconclusive
 	// result cancels all speculative work, even a queued reserve target.
 	checks := targetChecks{episode: e, slots: make(chan struct{}, maxConcurrent)}
+	e.traceRound(2)
 	second := checks.startPair(ctx, cancel, e.d.source, targetLimit)
 	winner := checks.reserve(ctx, best, hedgeAt, second)
 	if winner.tag == "" {
@@ -500,6 +502,7 @@ func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc,
 			} else {
 				wg.elapsed[i] = time.Since(started)
 			}
+			e.traceProbe(tag, i, started, err)
 		})
 	}
 	return &wg
