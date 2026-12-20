@@ -7,9 +7,10 @@ import "time"
 // All trace fields are updated under the monitor lock. No request or
 // configuration objects are retained by the diagnostic build.
 type monitorTrace struct {
-	episodes     uint64
-	current      *partialAttempt
-	PartialProof *partialProof `json:"partialProof,omitempty"`
+	AttemptHistory *attemptHistory `json:"attemptHistory,omitempty"`
+	episodes       uint64
+	current        *partialAttempt
+	PartialProof   *partialProof `json:"partialProof,omitempty"`
 
 	Generation           uint64 `json:"generation"`
 	Reason               string `json:"reason"`
@@ -76,6 +77,9 @@ func (m *Monitor) Trace() Trace {
 	defer m.mu.Unlock()
 	snapshot := m.trace
 	snapshot.current = nil
+	if h := snapshot.AttemptHistory; h != nil {
+		snapshot.AttemptHistory = &attemptHistory{Current: h.Current.snapshot(), Last: h.Last.snapshot()}
+	}
 	if snapshot.PartialProof != nil {
 		proof := *snapshot.PartialProof
 		snapshot.PartialProof = &proof

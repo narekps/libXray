@@ -236,6 +236,7 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 		return
 	}
 	m.trace.admit(now)
+	m.beginAttemptLocked(now)
 	m.cascade = false
 	m.handoff = noHandoff
 	m.stopRecoveryLocked()
@@ -244,6 +245,7 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if ctx.Err() != nil || m.active != d {
+			m.finishAttemptLocked(d, "", "canceled")
 			return
 		}
 		defer m.finishLocked(d)
@@ -253,10 +255,12 @@ func (m *Monitor) beginLocked(ctx context.Context, source string) {
 			// The live selector may have blocked past the deadline.
 			now := time.Now()
 			if d.publishBefore.IsZero() || now.Before(d.publishBefore) {
+				m.finishAttemptLocked(d, decision.Tag, decision.Reason)
 				m.pinLocked(source, decision, now)
 				return
 			}
 		}
+		m.finishAttemptLocked(d, "", "unconfirmed")
 		m.trace.decision("unconfirmed")
 		delay := backoff(retry.attempt)
 		start := time.Now()

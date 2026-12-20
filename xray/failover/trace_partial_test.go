@@ -104,7 +104,9 @@ func TestPartialProofCancellation(t *testing.T) {
 				f := setupMonitor(t)
 				f.healthy["A"] = true
 				if mode == "budget" {
-					f.fillBudget(t, 15)
+					// Even if the source cancels the reserve GET before
+					// admission, one GET plus all six probes must not fit.
+					f.fillBudget(t, 16)
 				}
 				unblock := make(chan struct{})
 				f.probes.verify = func(ctx context.Context, tag string, target Target) error {

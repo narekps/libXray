@@ -61,7 +61,9 @@ func (m *Monitor) Evaluate(ctx context.Context, source string) Decision {
 			break
 		}
 	}
+	e.traceSelection(p.Targets)
 	sourceResult, best, first := e.standard(ctx)
+	e.traceEvent("best", best.tag, -1, "")
 	src := sourceResult.err
 	if !e.continuing(ctx) {
 		return Decision{}
@@ -159,6 +161,7 @@ func (e *episode) measure(ctx context.Context, tag string, limit time.Duration) 
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}
+	e.traceGet(tag, err)
 	return measurement{tag: tag, elapsed: elapsed, err: err}
 }
 
@@ -405,6 +408,7 @@ func (e *targetChecks) reserve(ctx context.Context, best measurement, hedgeAt ti
 		// Try the next reserve after failure. Only hedge a pending pair
 		// once both source rounds failed and the last full window begins.
 		if pending > 0 {
+			e.traceEvent("wait", p.Tag, -1, "pair")
 			var hedge <-chan time.Time
 			if !hedgeAt.IsZero() {
 				hedge = time.After(time.Until(hedgeAt))
@@ -469,9 +473,12 @@ type targetPairRun struct {
 // or starting the per-target deadline. A failed pair cancels its context.
 func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc, tag string, timeout time.Duration) *targetPairRun {
 	var wg targetPairRun
+	trace := e.tracePair(tag)
 	for i, target := range e.pair {
+		trace.wait(i, e.slots)
 		select {
 		case <-ctx.Done():
+			trace.skip(i)
 			return &wg
 		case e.slots <- struct{}{}:
 		}
@@ -479,8 +486,10 @@ func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc,
 		if release == nil {
 			<-e.slots
 			cancel()
+			trace.skip(i)
 			break
 		}
+		trace.start(i)
 		wg.Go(func() {
 			defer func() {
 				release()
@@ -503,6 +512,7 @@ func (e *targetChecks) startPair(ctx context.Context, cancel context.CancelFunc,
 				wg.elapsed[i] = time.Since(started)
 			}
 			e.traceProbe(tag, i, started, err)
+			trace.end(i, err)
 		})
 	}
 	return &wg

@@ -134,6 +134,7 @@ func (m *Monitor) finishLocked(d *detection) {
 	if d != nil && m.active == d {
 		m.active = nil
 		d.cancel()
+		m.cancelAttemptLocked(d)
 	}
 }
 
