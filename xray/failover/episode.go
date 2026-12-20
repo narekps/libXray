@@ -400,8 +400,13 @@ func (e *targetChecks) reserve(ctx context.Context, best measurement, hedgeAt ti
 	defer workers.Wait()
 	defer cancel()
 	results := make(chan measurement, len(e.reserves))
+	// Prefer the successful GET without changing ranks for tracing or recovery.
+	order := e.reserves
+	if len(order) == 2 && order[1].Tag == best.tag && order[1].Exit != e.origin.Exit {
+		order = []Path{order[1], order[0]}
+	}
 	pending := 0
-	for _, p := range e.reserves {
+	for _, p := range order {
 		if p.Exit == e.origin.Exit {
 			continue
 		}

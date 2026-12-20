@@ -21,6 +21,172 @@ func delayedResult(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+func TestPartialReserveOrder(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		best string
+		want string
+	}{
+		{"empty", "", "B"},
+		{"unknown", "D", "B"},
+		{"first", "B", "B"},
+		{"only one", "C", "B"},
+		{"same exit", "C", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m := new(Monitor)
+				ctx := episodeFixture(m, successful, func(_ context.Context, tag string, _ Target) error {
+					if tag != "B" {
+						t.Errorf("unexpected target probe via %s", tag)
+					}
+					if tc.name == "same exit" {
+						return io.EOF // Even after B fails, C is ineligible.
+					}
+					return nil
+				})
+				emit(m, 4, "A", session.FlowFailed)
+				paths := m.policy.Paths
+				switch tc.name {
+				case "only one":
+					paths = paths[:2]
+				case "same exit":
+					paths[2].Exit = paths[0].Exit
+				}
+				e := episode{m: m, d: m.active, probes: m.probes, origin: paths[0], reserves: paths[1:], pair: m.policy.Targets}
+				checks := targetChecks{episode: &e, slots: make(chan struct{}, maxConcurrent)}
+				got := checks.reserve(ctx, measurement{tag: tc.best}, time.Time{}, nil)
+				require.Equal(t, tc.want, got.tag)
+			})
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		order []string
+		pin   string
+	}{
+		{"normal", []string{"C"}, "C"},
+		{"slow", []string{"C"}, "C"},
+		{"fallback", []string{"C", "B"}, "B"},
+		{"split", []string{"C", "B"}, ""},
+		{"late GET", []string{"B"}, "B"},
+		{"cancel", []string{"C"}, ""},
+		{"hedge", []string{"C", "B"}, ""},
+		{"full", nil, "C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				start := time.Now()
+				slow := tc.name == "slow" || tc.name == "hedge"
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					if tag == "B" || tag == "A" && tc.name == "full" {
+						return 0, io.EOF
+					}
+					delay := 500 * time.Millisecond
+					if tag == "A" {
+						delay = time.Second
+					} else if tc.name == "late GET" {
+						delay = 2 * time.Second
+					}
+					if slow {
+						delay += 2 * time.Second
+					}
+					return delay, delayedResult(ctx, delay)
+				}
+				var mu sync.Mutex
+				var order []string
+				var firstSource, fallback time.Duration
+				calls := map[string]int{}
+				limits := map[string]time.Duration{}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					key := tag + target.Exit
+					calls[key]++
+					if tag == "A" && firstSource == 0 {
+						firstSource = time.Since(start)
+					}
+					if tag != "A" && target.Exit == "x" {
+						order = append(order, tag)
+						if tag == "B" {
+							fallback = time.Since(start)
+						}
+					}
+					deadline, _ := ctx.Deadline()
+					limits[key] = time.Until(deadline)
+					mu.Unlock()
+					if tag == "A" {
+						if slow {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return io.EOF
+					}
+					switch tc.name {
+					case "cancel", "hedge":
+						if tc.name == "hedge" && key == "Cx" {
+							return delayedResult(ctx, 6500*time.Millisecond)
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					case "fallback", "split":
+						// Leave Cx and (for split) By successful on different paths.
+						if key == "Cy" || tc.name == "split" && key == "Bx" {
+							time.Sleep(time.Millisecond)
+							return io.EOF
+						}
+					}
+					return nil
+				}
+				f.stall("A")
+				if tc.name == "cancel" {
+					time.Sleep(6 * time.Second)
+					f.traffic("A")
+				}
+				time.Sleep(time.Until(start.Add(27 * time.Second)))
+				synctest.Wait()
+				require.Equal(t, tc.order, order)
+				require.Equal(t, tc.pin, f.pin)
+				require.Zero(t, f.running())
+				require.LessOrEqual(t, f.admitted(), 11)
+				if tc.name == "full" {
+					require.Empty(t, calls)
+					require.False(t, f.quarantine["A"].partial)
+					return
+				}
+				require.Equal(t, 2, calls["Ax"])
+				require.Equal(t, 2, calls["Ay"])
+				if tc.pin != "" {
+					q := f.quarantine["A"]
+					require.NotNil(t, q)
+					require.True(t, q.partial)
+					require.Equal(t, f.policy.Paths[1:], q.reserves)
+					require.Equal(t, 1, calls[tc.pin+"x"])
+					require.Equal(t, 1, calls[tc.pin+"y"])
+				}
+				switch tc.name {
+				case "normal", "fallback":
+					require.Equal(t, 2500*time.Millisecond, limits["Cx"])
+					if tc.name == "fallback" {
+						require.Equal(t, 5*time.Second, limits["Bx"])
+					}
+				case "late GET":
+					require.Equal(t, 2800*time.Millisecond, firstSource, "do not wait for C")
+				case "hedge":
+					require.Equal(t, 20*time.Second, fallback)
+					require.Equal(t, 7*time.Second, limits["Cx"])
+					require.Equal(t, 27*time.Second, fallback+limits["Bx"])
+					require.Equal(t, 11, f.admitted())
+				}
+			})
+		})
+	}
+}
+
 func TestSlowPartialTargets(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{

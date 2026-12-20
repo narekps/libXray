@@ -135,7 +135,7 @@ func TestAttemptHistory(t *testing.T) {
 				case "A":
 					time.Sleep(time.Second)
 					return io.EOF
-				case "B":
+				case "C":
 					time.Sleep(2 * time.Second)
 					return io.EOF
 				}
@@ -145,7 +145,12 @@ func TestAttemptHistory(t *testing.T) {
 			time.Sleep(10 * time.Second)
 			synctest.Wait()
 			tr := f.Trace()
-			require.Equal(t, "C", tr.Pin)
+			require.Equal(t, "B", tr.Pin)
+			require.NotNil(t, tr.PartialProof)
+			require.Equal(t, "B", tr.PartialProof.Winner)
+			for _, probe := range tr.PartialProof.Probes[4:] {
+				require.Equal(t, "B", probe.Tag)
+			}
 			h := tr.AttemptHistory.Last
 			require.Equal(t, tr.Generation-1, h.Generation)
 			b, err := json.Marshal(h)
@@ -166,13 +171,13 @@ func TestAttemptHistory(t *testing.T) {
 					get = event
 				case event.Kind == "best":
 					best = event
-				case event.Kind == "wait" && event.Tag == "B":
-					slot = event
-				case event.Kind == "probeStart" && event.Tag == "B" && event.Target == 3:
-					start = event
 				case event.Kind == "wait" && event.Tag == "C":
+					slot = event
+				case event.Kind == "probeStart" && event.Tag == "C" && event.Target == 3:
+					start = event
+				case event.Kind == "wait" && event.Tag == "B":
 					pending = event
-				case event.Kind == "pairStart" && event.Tag == "C":
+				case event.Kind == "pairStart" && event.Tag == "B":
 					next = event
 				}
 			}
@@ -184,7 +189,10 @@ func TestAttemptHistory(t *testing.T) {
 			require.Less(t, best.Seq, slot.Seq)
 			require.Equal(t, 3, slot.Running)
 			require.Equal(t, 3, slot.Target)
-			require.Equal(t, 1, slot.Rank)
+			require.Equal(t, 2, slot.Rank)
+			require.Equal(t, 2, start.Rank)
+			require.Equal(t, 1, pending.Rank)
+			require.Equal(t, 1, next.Rank)
 			require.Equal(t, "slot", slot.Result)
 			require.Equal(t, int64(1000), start.Ms-slot.Ms)
 			require.Equal(t, "pair", pending.Result)
