@@ -123,6 +123,11 @@ func (a *attemptRecord) add(kind, tag string, i int, result string, running int)
 func (e *episode) traceEvent(kind, tag string, i int, result string) {
 	e.m.mu.Lock()
 	defer e.m.mu.Unlock()
+	// A retained GET may drain after cancellation. Record its completion,
+	// but never report a new choice for an inactive episode.
+	if kind == "best" && e.m.active != e.d {
+		return
+	}
 	if a := e.m.attemptLocked(e.d); a != nil {
 		a.add(kind, tag, i, result, e.m.budget.running)
 	}

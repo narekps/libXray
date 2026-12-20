@@ -478,3 +478,201 @@ func TestSlowPartialPin(t *testing.T) {
 		})
 	}
 }
+
+func TestPartialPendingGETDeadline(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"late timer", "between targets", "before join", "after pair"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m := new(Monitor)
+				ctx := episodeFixture(m, func(ctx context.Context, tag string) (time.Duration, error) {
+					delay := time.Millisecond
+					if mode == "late timer" {
+						delay += firstRoundLimit
+					}
+					return delay, delayedResult(ctx, delay)
+				}, func(ctx context.Context, tag string, target Target) error {
+					if mode == "between targets" && target.Exit == "y" {
+						time.Sleep(2 * time.Millisecond)
+					}
+					if mode != "late timer" {
+						return io.EOF
+					}
+					<-ctx.Done()
+					time.Sleep(100 * time.Millisecond)
+					return ctx.Err()
+				})
+				emit(m, 4, "A", session.FlowSent)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				paths := m.policy.Paths
+				e := episode{m: m, d: m.active, probes: m.probes, origin: paths[0], reserves: paths[1:], pair: m.policy.Targets}
+				results := make(chan measurement, 1)
+				go func() { results <- e.measure(ctx, "C", 12*time.Second) }()
+				if mode == "before join" {
+					// Both verifiers fail immediately, but their workers
+					// release their slots only after the GET has returned.
+					synctest.Wait()
+					m.mu.Lock()
+					m.acquireLocked = func(*detection) func() {
+						return func() { time.Sleep(2 * time.Millisecond) }
+					}
+					m.mu.Unlock()
+				}
+				// Delay cancellation delivery. A successful GET can reach the
+				// queue during cleanup or between pair completion and sampling.
+				stop := func() {
+					if mode == "after pair" {
+						time.Sleep(2 * time.Millisecond)
+					}
+				}
+				best, first := e.overlapReserve(ctx, map[string]context.CancelFunc{"C": stop}, results)
+				require.True(t, first.failed)
+				require.Empty(t, results)
+				if mode == "between targets" {
+					require.Equal(t, "C", best.tag)
+					require.Equal(t, 2*time.Millisecond, first.ended.Sub(first.started))
+				} else {
+					require.Empty(t, best)
+				}
+				if mode == "before join" {
+					require.Equal(t, first.started, first.ended)
+				}
+			})
+		})
+	}
+}
+
+func TestPartialPendingGET(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		source time.Duration
+		keep   string
+		want   string
+	}{
+		{"normal", time.Second, "C", "C"},
+		{"slow", 3 * time.Second, "C", "C"},
+		{"first failed", time.Second, "C", "C"},
+		{"before hedge", 300 * time.Millisecond, "B", "B"},
+		{"same exit", time.Second, "B", "B"},
+		{"late", time.Second, "C", "B"},
+		{"late cleanup", time.Second, "C", "B"},
+		{"cancel", time.Second, "C", ""},
+		{"drain", time.Second, "C", "C"},
+		{"source veto", time.Second, "C", ""},
+		{"veto cleanup", time.Second, "C", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				if tc.name == "same exit" {
+					f.policy.Paths[2].Exit = "one"
+					entry := "other"
+					f.policy.Paths[2].Entry = &entry
+					f.Update(f.policy, true, 1)
+				}
+				f.fillBudget(t, 13) // Three GETs and exactly 4+2 checks left.
+				var mu sync.Mutex
+				ends := map[string]time.Duration{}
+				calls := map[string]int{}
+				var first time.Duration
+				var start time.Time
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					defer func() {
+						mu.Lock()
+						defer mu.Unlock()
+						ends[tag] = time.Since(start)
+					}()
+					if tag == "A" {
+						return tc.source, delayedResult(ctx, tc.source)
+					}
+					if tag == "B" && tc.name == "first failed" {
+						return 0, io.EOF
+					}
+					if tag != tc.keep {
+						<-ctx.Done()
+						if tc.name == "drain" {
+							time.Sleep(150 * time.Millisecond)
+						}
+						return 0, ctx.Err()
+					}
+					delay := 500 * time.Millisecond
+					switch tc.name {
+					case "late", "late cleanup", "source veto", "veto cleanup":
+						delay = firstRoundLimit + time.Millisecond
+					case "drain":
+						delay = 50 * time.Millisecond
+					}
+					duration := time.Until(start.Add(tc.source + delay))
+					return duration, delayedResult(ctx, duration)
+				}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					if first == 0 {
+						first = time.Since(start)
+					}
+					key := tag + target.Exit
+					calls[key]++
+					n := calls[key]
+					mu.Unlock()
+					if tag != "A" {
+						return nil
+					}
+					if n == 1 {
+						if tc.name == "source veto" || tc.name == "veto cleanup" && target.Exit == "x" {
+							return delayedResult(ctx, time.Second)
+						}
+						<-ctx.Done()
+						if tc.name == "late cleanup" || tc.name == "veto cleanup" {
+							time.Sleep(100 * time.Millisecond)
+						}
+						return ctx.Err()
+					}
+					return io.EOF
+				}
+				start = time.Now().Add(1800 * time.Millisecond)
+				f.stall("A")
+				time.Sleep(tc.source + 100*time.Millisecond)
+				synctest.Wait()
+				running := f.running()
+				if tc.name == "cancel" {
+					f.traffic("A")
+				}
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				require.Zero(t, f.running())
+				require.Equal(t, tc.want, f.pin)
+				if tc.name == "drain" {
+					require.Equal(t, tc.source+150*time.Millisecond, first)
+					require.Equal(t, 1, running, "canceled GET still owns its slot")
+				} else {
+					require.Equal(t, tc.source, first)
+					require.Equal(t, 3, running, "one GET alongside both source probes")
+				}
+				require.LessOrEqual(t, f.admitted(), 22)
+				if tc.name == "before hedge" {
+					require.NotContains(t, ends, "C")
+				} else if tc.name == "same exit" {
+					require.Equal(t, tc.source, ends["C"])
+				} else if tc.name != "first failed" && tc.name != "drain" {
+					require.Equal(t, tc.source, ends["B"])
+				}
+				switch tc.name {
+				case "late", "late cleanup":
+					require.Equal(t, tc.source+firstRoundLimit, ends["C"])
+				case "cancel":
+					require.Equal(t, tc.source+100*time.Millisecond, ends["C"])
+				case "source veto", "veto cleanup":
+					require.Equal(t, tc.source+time.Second, ends["C"])
+				}
+				if tc.want != "" {
+					require.Equal(t, map[string]int{"Ax": 2, "Ay": 2, tc.want + "x": 1, tc.want + "y": 1}, calls)
+					require.Equal(t, 13+len(ends)+6, f.admitted())
+				}
+			})
+		})
+	}
+}
