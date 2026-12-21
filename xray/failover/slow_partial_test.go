@@ -544,6 +544,118 @@ func TestPartialPendingGETDeadline(t *testing.T) {
 	}
 }
 
+// A fast source with a slow retained reserve GET still uses the slow reserve
+// deadline: limits follow the reserve's speed, not the source's.
+func TestPartialPendingSlowGET(t *testing.T) {
+	t.Parallel()
+	slow, fast := 1800*time.Millisecond, 1800*time.Millisecond-time.Nanosecond
+	for _, tc := range []struct {
+		name    string
+		get     time.Duration
+		publish time.Duration
+		want    string
+	}{
+		{"slow GET", slow, 0, "C"},
+		{"fast GET", fast, 0, "C"},
+		{"slow GET before deadline", slow, 27*time.Second - time.Nanosecond, "C"},
+		{"slow GET at deadline", slow, 27 * time.Second, ""},
+		{"fast GET at deadline", fast, 27 * time.Second, "C"},
+		{"slow GET hedge", slow, 0, "B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := setupMonitor(t)
+				hedge := tc.name == "slow GET hedge"
+				// The three flows open now and expire after 1.8 s.
+				start := time.Now()
+				var mu sync.Mutex
+				calls := map[string]int{}
+				limits := map[string]time.Duration{}
+				var fallback time.Duration
+				f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+					switch tag {
+					case "A":
+						return time.Second, delayedResult(ctx, time.Second)
+					case "C":
+						// The hedge starts 650 ms into the episode and ends
+						// during the first source round.
+						return tc.get, delayedResult(ctx, tc.get)
+					}
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					key := tag + target.Exit
+					calls[key]++
+					n := calls[key]
+					deadline, _ := ctx.Deadline()
+					limits[key] = time.Until(deadline)
+					if tag == "B" && fallback == 0 {
+						fallback = time.Since(start)
+					}
+					mu.Unlock()
+					switch {
+					case tag == "A" && n == 2 && !hedge:
+						return io.EOF
+					case tag == "A", hedge && key == "Cy":
+						<-ctx.Done()
+						return ctx.Err()
+					case hedge && key == "Cx":
+						// Hold the last slot so the other target starts late.
+						return delayedResult(ctx, 6500*time.Millisecond)
+					}
+					return nil
+				}
+				if tc.publish > 0 {
+					f.allowed = func(string) []string {
+						time.Sleep(time.Until(start.Add(tc.publish)))
+						return f.live
+					}
+				}
+				f.stall("A")
+				time.Sleep(time.Until(start.Add(28 * time.Second)))
+				synctest.Wait()
+				require.Zero(t, f.running())
+				require.Equal(t, tc.want, f.pin)
+				if tc.get == slow {
+					require.Equal(t, 7*time.Second, limits["Cx"], "a slow retained GET selects the per-target deadline limit")
+				} else {
+					// No reply median: twice the measured GET plus one second.
+					require.Equal(t, 2*tc.get+time.Second, limits["Cx"], "a fast retained GET keeps the measured limit")
+				}
+				if hedge {
+					require.Equal(t, 20*time.Second, fallback, "hedge the pending pair when the last window begins")
+					require.Equal(t, 7*time.Second, limits["Bx"])
+					require.Equal(t, 27*time.Second, fallback+limits["Bx"])
+					require.Equal(t, map[string]int{"Ax": 2, "Ay": 2, "Bx": 1, "By": 1, "Cx": 1, "Cy": 1}, calls)
+					require.Equal(t, 11, f.admitted())
+				} else {
+					require.Equal(t, map[string]int{"Ax": 2, "Ay": 2, "Cx": 1, "Cy": 1}, calls)
+					require.Equal(t, 9, f.admitted())
+				}
+				if tc.want == "" {
+					require.Empty(t, f.quarantine)
+					require.True(t, f.switched.IsZero(), "publication at the deadline is too late")
+					return
+				}
+				require.True(t, f.quarantine["A"].partial)
+				switched := f.switched.Sub(start)
+				switch {
+				case tc.publish > 0:
+					require.Equal(t, tc.publish, switched)
+				case hedge:
+					require.Equal(t, fallback, switched)
+				default:
+					// Detection (1.8 s), the source GET (1 s) and the first round (5.5 s).
+					require.Equal(t, 8300*time.Millisecond, switched)
+				}
+			})
+		})
+	}
+}
+
 func TestPartialPendingGET(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
