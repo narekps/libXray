@@ -45,6 +45,24 @@ func Select(paths []Path, targets []Target, source string, ranked []string) ([]P
 			return reserves[:1], fallback
 		}
 	}
+	if origin.Entry != nil || len(reserves) != 2 || reserves[0].Entry != nil || reserves[1].Entry != nil {
+		return reserves, pair
+	}
+
+	// Two direct reserves can fail together with the source. Keep the
+	// first choice and try relays in the same tiers and ranking order,
+	// without sacrificing an available pair for partial verification.
+	for _, level := range levels {
+		for _, relay := range level {
+			if relay.Entry == nil {
+				continue
+			}
+			candidate := []Path{reserves[0], relay}
+			if next := targetPair(targets, origin, candidate); len(next) >= len(pair) {
+				return candidate, next
+			}
+		}
+	}
 	return reserves, pair
 }
 
