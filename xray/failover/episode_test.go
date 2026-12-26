@@ -1033,3 +1033,152 @@ func TestReserveExtensionEndsWithSymptoms(t *testing.T) {
 		})
 	}
 }
+
+func directFirstMonitor(t *testing.T, sameExit bool) *monitorFixture {
+	t.Helper()
+	f := setupMonitor(t)
+	f.policy.Paths = directFirstPaths()
+	if sameExit {
+		f.policy.Paths[3].Exit = f.policy.Paths[0].Exit
+		f.policy.Paths[3].Group = f.policy.Paths[0].Group
+	}
+	f.live = append(f.live, "D")
+	f.probes.router = ranking{"B", "C", "D"}
+	f.healthy["B"], f.healthy["C"], f.healthy["D"] = false, false, true
+	f.Update(f.policy, true, 1)
+	return f
+}
+
+func TestDirectOutage(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := directFirstMonitor(t, false)
+		p := f.policy
+		p.Targets = nil
+		f.Update(p, true, 1)
+		m := f.Monitor
+		var ctx context.Context
+		m.startLocked = func(c context.Context, _ string) { ctx = c }
+		start := time.Now()
+		var mu sync.Mutex
+		launched := map[string]time.Duration{}
+		m.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+			mu.Lock()
+			launched[tag] = time.Since(start)
+			mu.Unlock()
+			if tag == "D" {
+				return time.Second, nil
+			}
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		m.Pick("A")
+		for id := uint64(1); id <= 4; id++ {
+			emit(m, id, "A", session.FlowFailed)
+		}
+		got := m.Evaluate(ctx, "A")
+		require.Equal(t, ranking{"B", "C", "D"}, m.probes.router)
+		require.Equal(t, Decision{"D", "full"}, got, "launched: %v", launched)
+		require.Equal(t, map[string]time.Duration{"A": 0, "B": 0, "D": 650 * time.Millisecond}, launched)
+		require.Len(t, m.budget.requests, 3)
+		require.Zero(t, m.budget.running)
+	})
+}
+
+func TestRelayPin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		sameExit, partial bool
+		want              string
+	}{
+		{"full", false, false, "D"},
+		{"same exit full", true, false, "D"},
+		{"quarantined relay", false, false, "C"},
+		{"all down", false, false, "A"},
+		{"partial", false, true, "D"},
+		{"same exit partial", true, true, "A"},
+		{"one target down", false, true, "A"},
+		{"incomplete relay proof", false, true, "A"},
+		{"split successes", false, true, "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := directFirstMonitor(t, tc.sameExit)
+				f.healthy["A"] = tc.partial
+				if tc.partial {
+					// Finish the failed B and successful D GETs before A. Otherwise
+					// a fast A can also start a speculative target pair on B.
+					measure := f.probes.measure
+					f.probes.measure = func(ctx context.Context, tag string) (time.Duration, error) {
+						if tag == "A" {
+							time.Sleep(time.Millisecond)
+						}
+						return measure(ctx, tag)
+					}
+				}
+				switch tc.name {
+				case "quarantined relay":
+					f.quarantine = map[string]*recovery{"D": {due: time.Now().Add(time.Minute)}}
+					f.healthy["C"] = true
+					// The original second direct reserve remains available.
+				case "all down":
+					f.healthy["D"] = false
+				}
+				var mu sync.Mutex
+				checks := map[string]int{}
+				f.probes.verify = func(ctx context.Context, tag string, target Target) error {
+					mu.Lock()
+					checks[tag+target.Exit]++
+					mu.Unlock()
+					if tag == "A" && tc.name == "one target down" && target.Exit == "y" {
+						return nil
+					}
+					if tc.name == "split successes" && tag != "A" {
+						if tag == "B" && target.Exit == "x" || tag == "D" && target.Exit == "y" {
+							return nil
+						}
+						// Let the other check succeed before this failure cancels it.
+						time.Sleep(time.Millisecond)
+						return io.EOF
+					}
+					if tag == "D" && (tc.name != "incomplete relay proof" || target.Exit != "y") {
+						return nil
+					}
+					return io.EOF
+				}
+				f.fail("A")
+				if tc.partial {
+					// Advance past the source GET and both delayed reserve failures.
+					time.Sleep(3 * time.Millisecond)
+					synctest.Wait()
+				}
+				require.Equal(t, tc.want, f.Pick("A"))
+				require.Equal(t, ranking{"B", "C", "D"}, f.probes.router)
+				require.LessOrEqual(t, f.admitted(), 11)
+				require.Zero(t, f.running())
+				switch tc.name {
+				case "partial":
+					require.Equal(t, map[string]int{"Ax": 2, "Ay": 2, "Dx": 1, "Dy": 1}, checks)
+					require.Equal(t, 9, f.admitted())
+				case "split successes":
+					require.Equal(t, map[string]int{"Ax": 2, "Ay": 2, "Bx": 1, "By": 1, "Dx": 1, "Dy": 1}, checks)
+					require.Equal(t, 11, f.admitted())
+				}
+				if tc.sameExit {
+					require.Zero(t, checks["Dx"]+checks["Dy"])
+				}
+				if tc.name == "full" {
+					f.healthy["A"] = true
+					for range 2 {
+						time.Sleep(30 * time.Second)
+						f.traffic("D")
+					}
+					require.Equal(t, []string{"A", "A"}, f.recorded())
+					require.Equal(t, "A", f.Pick("A"))
+				}
+			})
+		})
+	}
+}
